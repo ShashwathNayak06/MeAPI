@@ -11,6 +11,13 @@ Three rules hold throughout:
    users who never competed; that stays `null`.)
 2. **Derived values are labelled.** Anything computed by us rather than reported
    by the provider says so.
+2b. **A zero is only reported when it is true.** Every metric carries a
+   completeness status. `NO_ACTIVITY` means "we hold this range and you did
+   nothing" and reports `0`; `NO_DATA` means "we do not hold this range" and
+   reports `null`; `PARTIAL` reports the sum with `isLowerBound: true`. See
+   `src/lib/completeness.ts` - aggregation code has to pass a status through
+   `asNumberOrNull()` to get a number out, so an invented zero is not reachable
+   by accident.
 3. **None of these measure productivity.** Commit counts, contribution counts and
    coding hours measure *recorded activity*: how much of the work happened to
    pass through a tracked tool. A day of design, review, reading or debugging can
@@ -81,7 +88,8 @@ Problems whose **first ever** accepted submission falls inside the range. This i
 the correct metric for "how many problems did I solve this week" — it excludes
 re-solving something from last year, which `problems.solved.unique` over a range
 would otherwise count as new.
-`daily_activity.problems_solved_count` is built on this definition.
+The `problems.solved.first_accepted_in_range` metric key in `daily_metrics` is
+built on this definition.
 
 ### `problems.submissions.count` / `problems.submissions.accepted`
 Raw submission counts from `problem_submissions`. Includes repeats; this is
@@ -157,9 +165,16 @@ are reported.
 
 ### `activity.streak.current` / `activity.streak.longest`
 A **day** counts as active if, for that `local_date`, any provider has a
-`daily_activity` row with a non-zero counter among: `commit_count`,
-`contribution_count`, `submission_count`, `coding_seconds`, `pull_request_count`,
-`contest_count`.
+`daily_metrics` row with `value > 0` for any metric key in the activity set:
+`github.commits.count`, `github.contributions.count`,
+`problems.submissions.count`, `problems.solved.first_accepted_in_range`,
+`coding.seconds`, `github.pull_requests.count`, `contests.participated.count`.
+
+A day with **no rows at all** is not automatically a break in the streak: it is
+only a break if that date falls inside the provider's synced coverage. A date
+outside coverage, or inside a recorded gap, makes the streak **indeterminate**
+rather than broken, and the response says so. Reporting a broken streak because
+a sync failed would be inventing a fact (requirement 4).
 
 - Days are **local** dates from `profiles.timezone` (decision D7).
 - The current streak counts back from **today**, and is *not* broken by today

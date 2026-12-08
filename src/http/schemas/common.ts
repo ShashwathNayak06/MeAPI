@@ -1,0 +1,151 @@
+/**
+ * Shared response schemas.
+ *
+ * Every success response is { data, meta } and every failure is { error }, so
+ * clients can be written once. `meta.freshness` is mandatory on anything backed
+ * by synced data - that is the contract that keeps a stale answer honest.
+ */
+import { z } from "@hono/zod-openapi";
+
+export const ProviderSchema = z
+  .enum(["GITHUB", "LEETCODE", "CODEFORCES", "WAKATIME"])
+  .openapi({ example: "GITHUB" });
+
+export const DataStatusSchema = z
+  .enum([
+    "OK",
+    "NO_ACTIVITY",
+    "NO_DATA",
+    "PARTIAL",
+    "NEVER_SYNCED",
+    "NOT_CONFIGURED",
+    "PROVIDER_UNAVAILABLE",
+  ])
+  .openapi({
+    description:
+      "Completeness of the answer. NO_ACTIVITY means a true zero; NO_DATA " +
+      "means unknown and is never rendered as zero.",
+    example: "OK",
+  });
+
+export const CoverageSchema = z
+  .object({
+    earliestSyncedDate: z.string().nullable().openapi({ example: "2024-01-01" }),
+    latestSyncedDate: z.string().nullable().openapi({ example: "2026-12-08" }),
+    backfillCompleted: z.boolean(),
+    historyLimitReason: z.string().nullable().openapi({
+      example: "WakaTime free plan restricts historical ranges",
+    }),
+  })
+  .openapi("Coverage");
+
+export const FreshnessSchema = z
+  .object({
+    status: z
+      .enum(["FRESH", "STALE", "DEGRADED", "NEVER_SYNCED", "NOT_CONFIGURED"])
+      .openapi({ example: "FRESH" }),
+    lastSuccessfulSyncAt: z.string().nullable(),
+    ageSeconds: z.number().int().nullable(),
+    staleness: z.number().nullable().openapi({
+      description: "Age as a multiple of the provider's sync interval; >1 is overdue.",
+    }),
+    syncIntervalMinutes: z.number().int().nullable(),
+    consecutiveFailures: z.number().int(),
+    coverage: CoverageSchema.nullable(),
+  })
+  .openapi("Freshness");
+
+export const MetaSchema = z
+  .object({
+    requestId: z.string().openapi({ example: "4e2f8c1a-0b7d-4a5e-9c3f-1d2b3a4c5d6e" }),
+    generatedAt: z.string().openapi({ example: "2026-12-08T14:30:00.000Z" }),
+    timezone: z.string().openapi({
+      description: "IANA zone used for every local date in this response.",
+      example: "Asia/Kolkata",
+    }),
+    freshness: z.record(z.string(), FreshnessSchema).optional(),
+    definitions: z
+      .array(z.string())
+      .optional()
+      .openapi({
+        description: "Metric keys used, as documented in docs/METRICS.md.",
+        example: ["github.commits.count"],
+      }),
+  })
+  .openapi("Meta");
+
+export const ErrorSchema = z
+  .object({
+    error: z.object({
+      code: z.string().openapi({ example: "UNAUTHORIZED" }),
+      message: z.string().openapi({ example: "A valid API key is required" }),
+      details: z
+        .array(z.object({ field: z.string().optional(), message: z.string() }))
+        .optional(),
+      requestId: z.string(),
+    }),
+  })
+  .openapi("Error");
+
+/** Wraps a payload schema in the standard envelope. */
+export function envelope<T extends z.ZodType>(data: T) {
+  return z.object({ data, meta: MetaSchema });
+}
+
+export const HealthSchema = z
+  .object({
+    status: z.enum(["ok", "degraded", "down"]).openapi({ example: "ok" }),
+    version: z.string().openapi({ example: "0.2.0" }),
+    uptimeSeconds: z.number().int(),
+    timezone: z.string().openapi({ example: "Asia/Kolkata" }),
+    /** Canonical server time, always UTC (requirement 1). */
+    serverTimeUtc: z.string().openapi({ example: "2026-12-08T14:30:00.000Z" }),
+    localDate: z.string().openapi({
+      description: "Today's date in the configured timezone.",
+      example: "2026-12-08",
+    }),
+    database: z.object({
+      status: z.enum(["up", "down"]),
+      latencyMs: z.number().int(),
+      migrationsApplied: z.number().int().nullable(),
+    }),
+  })
+  .openapi("Health");
+
+export const ProfileSchema = z
+  .object({
+    displayName: z.string().openapi({ example: "Shashwath" }),
+    headline: z.string().nullable(),
+    bio: z.string().nullable(),
+    email: z.string().nullable(),
+    avatarUrl: z.string().nullable(),
+    locationLabel: z.string().nullable(),
+    websiteUrl: z.string().nullable(),
+    timezone: z.string().openapi({ example: "Asia/Kolkata" }),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("Profile");
+
+export const IntegrationSchema = z
+  .object({
+    provider: ProviderSchema,
+    enabled: z.boolean(),
+    configured: z.boolean().openapi({
+      description: "Whether credentials/handle are present in the environment.",
+    }),
+    externalUsername: z.string().nullable(),
+    syncIntervalMinutes: z.number().int(),
+    capabilities: z.array(z.string()).openapi({ example: ["commits", "repositories"] }),
+    freshness: FreshnessSchema,
+    coverageGaps: z.array(
+      z.object({
+        capability: z.string(),
+        startDate: z.string(),
+        endDate: z.string(),
+        reason: z.string(),
+        detail: z.string().nullable(),
+      }),
+    ),
+  })
+  .openapi("Integration");

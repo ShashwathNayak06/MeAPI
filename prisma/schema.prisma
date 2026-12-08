@@ -63,15 +63,35 @@ enum LogLevel {
   ERROR
 }
 
-enum ActivityType {
-  COMMIT
-  PULL_REQUEST
-  ISSUE
-  CODE_REVIEW
-  PROBLEM_SOLVED
-  SUBMISSION
-  CONTEST
-  CODING_SESSION
+/// Closed taxonomy of life domains an activity can belong to. Deliberately
+/// forward-looking: this is a general-purpose personal data API, not a
+/// developer-stats API (requirement 6). Values here cost nothing and are NOT
+/// implementations - no integration exists for MEDIA/GAMING/FITNESS/etc. yet.
+/// The specific `ActivityEvent.type` is an open String instead, validated by a
+/// code-side registry, so a new source needs no enum migration (decision D17).
+enum ActivityDomain {
+  SOFTWARE_DEVELOPMENT
+  PROBLEM_SOLVING
+  TIME_TRACKING
+  MEDIA
+  GAMING
+  FITNESS
+  FINANCE
+  CALENDAR
+  READING
+  LEARNING
+  CUSTOM
+}
+
+/// Why a stretch of history is known to be missing. Distinguishing these is
+/// what lets the API say "no data" instead of "zero" (requirement 4).
+enum CoverageGapReason {
+  PROVIDER_UNAVAILABLE
+  RATE_LIMITED
+  PLAN_RESTRICTED
+  NOT_SUPPORTED_BY_PROVIDER
+  SYNC_FAILED
+  BEFORE_ACCOUNT_CREATION
 }
 
 enum Difficulty {
@@ -303,6 +323,10 @@ model GithubRepository {
   /// Per-repository commit watermark so incremental syncs can use `since=`.
   commitCursor DateTime? @map("commit_cursor") @db.Timestamptz(3)
 
+  /// Sanitized provider extras (license, visibility flags, ...). Size-capped
+  /// and key-denylisted by sanitizeMetadata(); never a raw API response (D18).
+  providerMetadata Json @default("{}") @map("provider_metadata")
+
   commits      GithubCommit[]
   languages    GithubRepositoryLanguage[]
   pullRequests GithubPullRequest[]
@@ -526,6 +550,10 @@ model ProblemSubmission {
   participantType   String? @map("participant_type")
   url               String?
 
+  /// Sanitized judge-specific extras (testset, points, ...). Never raw payloads
+  /// and never submitted source code (D18).
+  providerMetadata Json @default("{}") @map("provider_metadata")
+
   problem Problem? @relation(fields: [problemId], references: [id], onDelete: SetNull)
 
   @@unique([provider, externalId])
@@ -572,6 +600,9 @@ model ContestParticipation {
   participatedAt DateTime @map("participated_at") @db.Timestamptz(3)
   localDate      DateTime @map("local_date") @db.Date
 
+  /// Sanitized provider extras (per-problem results summary, ...) (D18).
+  providerMetadata Json @default("{}") @map("provider_metadata")
+
   contest Contest @relation(fields: [contestId], references: [id], onDelete: Cascade)
 
   @@index([provider, participatedAt])
@@ -594,6 +625,9 @@ model CodingDaySummary {
   /// False while the provider may still append heartbeats to this day.
   isFinalized Boolean  @default(false) @map("is_finalized")
   syncedAt    DateTime @default(now()) @map("synced_at") @db.Timestamptz(3)
+
+  /// Sanitized provider extras (range labels, timezone reported, ...) (D18).
+  providerMetadata Json @default("{}") @map("provider_metadata")
 
   breakdowns CodingBreakdown[]
 
@@ -628,9 +662,13 @@ model CodingBreakdown {
 /// rebuildable from them; the provider tables remain the source of truth
 /// (decision D1). sourceTable/sourceId preserve lineage back to the origin row.
 model ActivityEvent {
-  id       String       @id @default(cuid())
+  id       String         @id @default(cuid())
   provider Provider
-  type     ActivityType
+  domain   ActivityDomain
+  /// Open vocabulary ("commit", "pull_request", "track_played", "workout"),
+  /// validated against the registry in src/analytics/definitions.ts. A String
+  /// rather than an enum so a new data source needs no migration (D17).
+  type     String
   /// Natural key within (provider, type): commit sha, submission id, etc.
   externalRef String @map("external_ref")
 
@@ -651,52 +689,110 @@ model ActivityEvent {
 
   sourceTable String @map("source_table")
   sourceId    String @map("source_id")
-  metadata    Json   @default("{}")
+  /// Sanitized provider-specific extras. Passed through sanitizeMetadata()
+  /// (size-capped, key-denylisted) before write - never a raw API response
+  /// and never credentials (requirement 3, decision D18).
+  providerMetadata Json @default("{}") @map("provider_metadata")
 
   @@unique([provider, type, externalRef])
   @@index([occurredAt(sort: Desc)])
   @@index([localDate, provider])
   @@index([provider, type, occurredAt(sort: Desc)])
+  @@index([domain, occurredAt(sort: Desc)])
   @@index([isPrivate])
   @@map("activity_events")
 }
 
-/// Pre-aggregated per-day, per-provider counters. Powers heatmaps, streaks and
-/// "today" with a single index scan instead of fanning out across provider
-/// tables. Derived and rebuildable. There is deliberately no "all providers"
-/// sentinel row - totals are summed in SQL, so a stale sentinel can never
-/// disagree with its own parts.
-model DailyActivity {
+/// Pre-aggregated daily rollups, keyed by metric instead of by column. Powers
+/// heatmaps, streaks and "today" with a single index scan rather than fanning
+/// out across provider tables. Derived and rebuildable.
+///
+/// This is narrow (provider, date, metric_key, value) rather than a wide table
+/// of commit_count/problems_solved_count/... columns, because the wide form is
+/// domain-locked: adding Spotify would mean an ALTER TABLE per metric. Keys are
+/// the same strings documented in docs/METRICS.md (decision D16).
+///
+/// `date` is a LOCAL date in profiles.timezone (Asia/Kolkata), not UTC.
+/// A row's ABSENCE means "no data" and must not be read as zero - resolve it
+/// against provider_coverage first (requirement 4).
+model DailyMetric {
   id       String   @id @default(cuid())
   provider Provider
   date     DateTime @db.Date
+  /// e.g. "github.commits.count", "problems.solved.first_accepted_in_range".
+  metricKey String  @map("metric_key")
 
-  commitCount Int @default(0) @map("commit_count")
-  /// Mirrors github_contribution_days.total_contributions. Never commit-derived.
-  contributionCount Int @default(0) @map("contribution_count")
-  pullRequestCount  Int @default(0) @map("pull_request_count")
-  issueCount        Int @default(0) @map("issue_count")
-  reviewCount       Int @default(0) @map("review_count")
-
-  submissionCount         Int @default(0) @map("submission_count")
-  acceptedSubmissionCount Int @default(0) @map("accepted_submission_count")
-  /// Problems whose FIRST accepted submission landed on this date.
-  problemsSolvedCount     Int @default(0) @map("problems_solved_count")
-  contestCount            Int @default(0) @map("contest_count")
-
-  codingSeconds Int @default(0) @map("coding_seconds")
-  eventCount    Int @default(0) @map("event_count")
+  value Decimal @db.Decimal(18, 4)
+  unit  String  @default("count")
 
   computedAt DateTime @default(now()) @map("computed_at") @db.Timestamptz(3)
 
-  @@unique([provider, date])
+  @@unique([provider, date, metricKey])
   @@index([date(sort: Desc)])
-  @@map("daily_activity")
+  @@index([metricKey, date(sort: Desc)])
+  @@map("daily_metrics")
+}
+
+/// How much history we actually hold, per provider per capability. Without this
+/// the API cannot tell "you did nothing that week" from "we never synced that
+/// week" (requirement 4/5).
+///
+/// `capability` is a String, not an enum: capabilities proliferate per domain
+/// (commits, tracks_played, workouts, transactions) and are validated by a
+/// code-side registry, so a new source needs no migration (D17).
+model ProviderCoverage {
+  id         String   @id @default(cuid())
+  provider   Provider
+  capability String
+
+  /// Oldest and newest LOCAL dates confirmed synced for this capability.
+  earliestSyncedDate DateTime? @map("earliest_synced_date") @db.Date
+  latestSyncedDate   DateTime? @map("latest_synced_date") @db.Date
+
+  /// True once a historical backfill has run to the provider's own limit.
+  backfillCompleted Boolean @default(false) @map("backfill_completed")
+  /// Why history cannot reach further back - e.g. "wakatime free plan",
+  /// "leetcode exposes no submission history". Surfaced in API responses so
+  /// a short history is explained rather than looking like inactivity.
+  historyLimitReason String? @map("history_limit_reason") @db.Text
+
+  lastVerifiedAt DateTime @default(now()) @map("last_verified_at") @db.Timestamptz(3)
+
+  @@unique([provider, capability])
+  @@map("provider_coverage")
+}
+
+/// Known holes inside an otherwise-covered range, with the reason. A date
+/// falling in a gap is reported as missing, never as zero (requirement 4/5).
+model CoverageGap {
+  id         String   @id @default(cuid())
+  provider   Provider
+  capability String
+
+  startDate DateTime @map("start_date") @db.Date
+  endDate   DateTime @map("end_date") @db.Date
+
+  reason CoverageGapReason
+  detail String?           @db.Text
+
+  detectedAt DateTime  @default(now()) @map("detected_at") @db.Timestamptz(3)
+  /// Set when a later sync successfully filled the hole.
+  resolvedAt DateTime? @map("resolved_at") @db.Timestamptz(3)
+
+  @@unique([provider, capability, startDate, endDate])
+  @@index([provider, capability, resolvedAt])
+  @@map("coverage_gaps")
 }
 
 /// Point-in-time captures of metrics that external APIs only ever report as
 /// "current" (total solved, stars, rating). Without this we could never draw a
 /// trend line retroactively (decision D8).
+///
+/// NOT interchangeable with daily_metrics, and the difference is lifecycle:
+/// daily_metrics is DERIVED from our own rows and is wiped and rebuilt by the
+/// projection job, whereas metric_snapshots is CAPTURED and irreplaceable -
+/// once the moment passes the value cannot be recomputed from anything we
+/// hold. The rebuild job must never truncate this table.
 model MetricSnapshot {
   id          String      @id @default(cuid())
   metricKey   String      @map("metric_key")

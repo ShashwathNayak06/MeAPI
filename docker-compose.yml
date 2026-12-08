@@ -1,0 +1,42 @@
+# Phase 2 provides the database service only. The application service and
+# Dockerfile land in Phase 6; until then the app runs on the host with Bun and
+# connects to this container.
+#
+# Port note: the host port is configurable and defaults to 5433, NOT 5432.
+# This machine already has two Postgres listeners - an unrelated project's
+# container on 5432 and a local PostgreSQL 18 service on 5434 - so a hardcoded
+# 5432 fails with "port is already allocated". Override POSTGRES_HOST_PORT if
+# 5433 is taken too, and keep DATABASE_URL in step with it.
+
+services:
+  postgres:
+    # Pinned to an exact patch version, not `18-alpine`, so a rebuild months
+    # from now gets the same server (requirement 9).
+    image: postgres:18.1-alpine
+    container_name: meapi-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-meapi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meapi}
+      POSTGRES_DB: ${POSTGRES_DB:-meapi}
+      # Keep the server in UTC. All canonical timestamps are UTC; the
+      # Asia/Kolkata projection happens in application code, never implicitly
+      # via a server timezone (requirement 1).
+      TZ: UTC
+      PGTZ: UTC
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - meapi-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Named user/db explicitly: bare pg_isready can report ready before the
+      # init scripts have created the application database.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-meapi} -d ${POSTGRES_DB:-meapi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  meapi-pgdata:
+    name: meapi-pgdata

@@ -1,0 +1,159 @@
+/**
+ * Environment validation.
+ *
+ * Deliberately a function over an injectable source rather than a module-level
+ * `parse(process.env)`: that makes "what happens when a variable is missing"
+ * testable without mutating global state, and keeps importing this module free
+ * of side effects.
+ *
+ * Error messages list missing/invalid KEYS ONLY - never values - so a
+ * misconfigured secret cannot be leaked into logs or a crash report.
+ */
+import { z } from "zod";
+
+/** Rejects anything the host platform does not recognise as an IANA zone. */
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const booleanish = z
+  .enum(["true", "false", "1", "0"])
+  .transform((v) => v === "true" || v === "1");
+
+export const EnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  LOG_LEVEL: z
+    .enum(["trace", "debug", "info", "warn", "error", "fatal"])
+    .default("info"),
+
+  /**
+   * Timezone for every local_date projection, streak and user-facing day
+   * boundary. Canonical timestamps remain UTC regardless (requirement 1).
+   */
+  APP_TIMEZONE: z
+    .string()
+    .min(1)
+    .default("Asia/Kolkata")
+    .refine(isValidTimeZone, {
+      message: "must be a valid IANA timezone identifier, e.g. Asia/Kolkata",
+    }),
+
+  // The only hard requirement - there is no sensible default for it.
+  DATABASE_URL: z
+    .string()
+    .min(1)
+    .refine((v) => v.startsWith("postgres://") || v.startsWith("postgresql://"), {
+      message: "must be a postgresql:// connection string",
+    }),
+
+  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(120),
+  RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().positive().default(60),
+
+  PUBLIC_CORS_ORIGINS: z.string().default(""),
+
+  // Provider credentials are optional: the app must boot and serve already
+  // synced data with no provider configured at all.
+  GITHUB_USERNAME: z.string().optional(),
+  GITHUB_TOKEN: z.string().optional(),
+  LEETCODE_USERNAME: z.string().optional(),
+  LEETCODE_SESSION: z.string().optional(),
+  LEETCODE_CSRF_TOKEN: z.string().optional(),
+  CODEFORCES_HANDLE: z.string().optional(),
+  WAKATIME_API_KEY: z.string().optional(),
+
+  SYNC_SCHEDULER_ENABLED: booleanish.default(false),
+  SYNC_BACKFILL_START_DATE: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD")
+    .optional(),
+  SYNC_BACKOFF_BASE_SECONDS: z.coerce.number().int().positive().default(60),
+  SYNC_BACKOFF_MAX_SECONDS: z.coerce.number().int().positive().default(21_600),
+  SYNC_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
+});
+
+export type Env = z.infer<typeof EnvSchema>;
+
+export class EnvValidationError extends Error {
+  readonly issues: ReadonlyArray<{ key: string; message: string }>;
+
+  constructor(issues: ReadonlyArray<{ key: string; message: string }>) {
+    const summary = issues.map((i) => `  - ${i.key}: ${i.message}`).join("\n");
+    super(
+      `Invalid environment configuration (${issues.length} problem${
+        issues.length === 1 ? "" : "s"
+      }):\n${summary}\n\nCopy .env.example to .env and fill in the missing values.`,
+    );
+    this.name = "EnvValidationError";
+    this.issues = issues;
+  }
+}
+
+/**
+ * Values that are present in .env but obviously not real. Copying
+ * .env.example to .env leaves placeholders behind, and treating those as
+ * configured is actively harmful: the scheduler would mark providers enabled
+ * and then hammer GitHub with `ghp_replace_me` until it backed off. Absent is
+ * the honest reading.
+ */
+const PLACEHOLDER_PATTERNS: readonly RegExp[] = [
+  /^your[-_]/i,
+  /replace[-_]?me/i,
+  /^change[-_]?me/i,
+  /^(xxx+|todo|tbd|placeholder|example)$/i,
+];
+
+export function isPlaceholderValue(value: string): boolean {
+  return PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(value.trim()));
+}
+
+/**
+ * Treats empty strings and template placeholders as absent. Without this, a
+ * line like `GITHUB_TOKEN=` would satisfy an `optional()` check and fail
+ * confusingly much later when a provider authenticates with "".
+ *
+ * DATABASE_URL is exempt: it is required, so a placeholder there must surface
+ * as a validation error naming the key, not vanish into "missing".
+ */
+function withoutBlanksOrPlaceholders(
+  source: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined || value.trim() === "") continue;
+    if (key !== "DATABASE_URL" && isPlaceholderValue(value)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+export function parseEnv(source: Record<string, string | undefined>): Env {
+  const result = EnvSchema.safeParse(withoutBlanksOrPlaceholders(source));
+  if (result.success) return result.data;
+
+  const issues = result.error.issues.map((issue) => ({
+    key: issue.path.join(".") || "(root)",
+    // `received`/`input` are intentionally not interpolated: for a bad
+    // DATABASE_URL that would print credentials.
+    message: issue.message,
+  }));
+  throw new EnvValidationError(issues);
+}
+
+let cached: Env | null = null;
+
+/** Parses and caches `process.env`. Throws EnvValidationError on first use. */
+export function getEnv(): Env {
+  cached ??= parseEnv(process.env);
+  return cached;
+}
+
+/** Test-only hook so suites can reset or inject configuration. */
+export function setEnvForTesting(env: Env | null): void {
+  cached = env;
+}

@@ -1,6 +1,12 @@
-# MeAPI — Architecture (Phase 1)
+# MeAPI — Architecture
 
-Status: **proposed, awaiting approval**. No application code exists yet.
+Status: **Phases 1–2 implemented.** The application skeleton, database,
+authentication, health and documentation are in place and verified. No provider
+integrations exist yet — those are Phase 3 onwards, and the API reports their
+absence honestly rather than returning zeros.
+
+Section 10 records the Phase 2 requirement review and the schema changes it
+caused (D16–D19).
 
 MeAPI is long-lived personal data infrastructure: a single-user service that
 pulls activity from external developer platforms, normalizes it, stores it
@@ -31,7 +37,7 @@ come first.
 | F11 | Prisma 7 **removed `url` from the `datasource` block** (error P1012). It requires `prisma.config.ts` plus a driver adapter. | See D14. |
 | F12 | npm's `prisma@latest` currently resolves to **`8.0.0-rc.41`**, a release candidate. Newest stable is `7.10.1`. | All Prisma packages are pinned exactly. Never `latest`. |
 | F13 | Prisma 7 generates a **pure-TypeScript client with no Rust query engine binary**. Verified it generates and loads under Bun 1.3.14 with typed model accessors. | Chosen deliberately: smaller image, no native-binary friction on Bun. |
-| F14 | `bunx --bun prisma ...` silently swallowed both stdout and the exit code on this machine — a deliberately broken schema still exited 0. | Prisma CLI is always invoked through Node (`npx` / `node_modules/.bin`), never `bunx --bun`. This matters for CI, where a silent exit 0 would make migrations look green while failing. |
+| F14 | `bunx --bun prisma ...` silently swallowed both stdout and the exit code on this machine — a deliberately broken schema still exited 0. The `--bun` flag (forcing Bun's runtime) is the cause: scripts written as `npx --no-install prisma`, which `bun run` rewrites to `bun x`, do propagate errors — re-verified in Phase 2 by appending an invalid model and confirming `bun run db:generate` exits 1. | Prisma commands are written as `npx --no-install prisma` and must never carry `--bun`. This matters most in CI, where a silent exit 0 would make migrations look green while failing. |
 
 ### What we will *not* pretend to collect
 
@@ -62,7 +68,7 @@ Normalization Layer         src/providers/<name>/normalize.ts   [pure functions]
 Persistence                 idempotent upserts on natural keys
     │
     ▼
-PostgreSQL  ──────────────► Projection (activity_events, daily_activity)
+PostgreSQL  ──────────────► Projection (activity_events, daily_metrics)
     │
     ▼
 Analytics Engine            src/analytics/     [SQL + typed aggregation]
@@ -82,20 +88,36 @@ tests mock.
 Every integration implements one interface. Adding a provider means adding a
 folder and one registry line; **no existing integration is touched.**
 
+The implemented contract is `src/providers/types.ts`. Note that the
+`Capability` union proposed in Phase 1 became an open `string` in Phase 2 (D17),
+and that nothing in the core types names a commit or a repository (D17,
+requirement 6):
+
 ```ts
-// src/providers/types.ts  (shape proposed for Phase 2)
-export type Capability =
-  | 'profile' | 'repositories' | 'commits' | 'contributions'
-  | 'pull_requests' | 'issues' | 'problems' | 'submissions'
-  | 'contests' | 'coding_time';
+// src/providers/types.ts  (as implemented)
+export type Capability = string; // open vocabulary; see D17
 
 export interface SyncContext {
-  mode: 'FULL_BACKFILL' | 'INCREMENTAL';
+  readonly mode: 'FULL_BACKFILL' | 'INCREMENTAL';
   /** Opaque watermark this adapter wrote last run. */
-  cursor: string | null;
-  window: { start: Date; end: Date };
-  logger: StepLogger;
-  signal: AbortSignal;
+  readonly cursor: string | null;
+  readonly window: { readonly start: Date; readonly end: Date };
+  readonly timeZone: string;
+  readonly logger: StepLogger;
+  readonly signal: AbortSignal;
+}
+
+/** Domain-neutral: quantity + unit carries a commit, a run or a transaction. */
+export interface NormalizedEvent {
+  readonly domain: string;
+  readonly type: string;
+  readonly externalRef: string;
+  readonly occurredAt: Date;
+  readonly localDate: LocalDate;
+  readonly quantity: number;
+  readonly unit: string;
+  readonly isPrivate: boolean;
+  readonly providerMetadata?: Record<string, unknown>;
 }
 
 export interface DataProvider<TRaw = unknown> {
@@ -184,7 +206,7 @@ deliberately-broken control file to confirm the validator was actually running.
 
 **D1 — Hybrid model: provider tables are truth, unified tables are derived.**
 Provider tables (`github_commits`, `problem_submissions`, …) keep full fidelity.
-`activity_events` and `daily_activity` are **derived projections**, rebuildable
+`activity_events` and `daily_metrics` are **derived projections**, rebuildable
 from the provider tables. *Why:* a request-time `UNION` across six provider
 tables is both slow and a coupling point — every new provider would change the
 activity query. *Cost:* derived data can drift, so it must be deterministically
@@ -235,7 +257,7 @@ don't snapshot them, no trend line can ever be drawn retroactively.
 `definition_version` is stored so that changing a formula doesn't silently
 corrupt old points.
 
-**D9 — No "ALL providers" sentinel row in `daily_activity`.** Totals are summed
+**D9 — No "ALL providers" sentinel row in `daily_metrics`.** Totals are summed
 in SQL. A stored aggregate row can disagree with the rows it aggregates, and that
 class of bug is miserable to find.
 
@@ -364,10 +386,13 @@ MeAPI/
 │   ├── db/client.ts           # PrismaClient + pg adapter
 │   ├── generated/prisma/      # generated client (gitignored)
 │   ├── http/
-│   │   ├── middleware/        # auth, rate-limit, error, request-id, logging
-│   │   ├── routes/            # health, me, github, leetcode, codeforces,
-│   │   │                      # coding, activity, analytics, system
-│   │   └── schemas/           # Zod request/response + OpenAPI
+│   │   ├── middleware/        # observability, auth, rate-limit, error
+│   │   ├── routes/            # health, me, integrations (+ provider routes
+│   │   │                      # from Phase 3: github, leetcode, codeforces,
+│   │   │                      # coding, activity, analytics)
+│   │   ├── schemas/           # Zod request/response + OpenAPI
+│   │   ├── serializers/       # public.ts - explicit field allowlists (D11/req 7)
+│   │   └── meta.ts            # the {data, meta} envelope builder
 │   ├── providers/
 │   │   ├── types.ts           # DataProvider contract
 │   │   ├── registry.ts        # the one file a new provider touches
@@ -429,13 +454,124 @@ Still needed, and only when the phase that uses them arrives:
 
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
-| **1** *(this doc)* | Architecture, folder structure, schema | Schema validates; design approved |
-| **2** | Bun/Hono init, pinned deps, `prisma.config.ts`, initial migration + raw SQL, env validation, API-key auth, `/health`, `/me`, Swagger, logging, error handling | `bun test` green, typecheck clean, migration applies to a real Postgres, `/health` reports DB status |
+| **1** ✅ | Architecture, folder structure, schema | Schema validates; design approved |
+| **2** ✅ | Bun/Hono init, pinned deps, `prisma.config.ts`, initial migration + raw SQL, env validation, API-key auth, `/health`, `/me`, `/integrations`, Swagger, logging, error handling | 160 tests green, typecheck clean, migration applied and verified against real Postgres |
 | **3** | GitHub adapter (REST + GraphQL), sync engine, scheduler, locking, backoff, backfill + incremental | Re-syncing a window creates zero duplicate rows; GitHub endpoints serve real data; contributions ≠ commits verified by test |
 | **4** | Codeforces, WakaTime, LeetCode adapters (in that order — most to least stable) | Each provider's `normalize()` tested from fixtures; one failing provider leaves others `SUCCESS` |
-| **5** | Projections (`activity_events`, `daily_activity`), analytics engine, snapshots, reports | Hand-computed streak/aggregate fixtures pass; rebuild is idempotent |
+| **5** | Projections (`activity_events`, `daily_metrics`), analytics engine, snapshots, reports | Hand-computed streak/aggregate fixtures pass; rebuild is idempotent |
 | **6** | Dockerfile, compose, CI, security review, README, examples | `docker compose up` works from clean clone; CI green on Linux |
 
 Phase 4 deliberately sequences Codeforces first: it is the only fully
 documented, stable, auth-free API (F4), which makes it the best shakedown for
 the adapter contract before taking on LeetCode's unofficial endpoint.
+
+---
+
+## 10. Phase 2 requirement review
+
+The ten additional requirements, each checked against the Phase 1 design. Four
+needed schema changes; those were applied **before** the initial migration, so
+there is no migration debt.
+
+| # | Requirement | Verdict |
+|---|---|---|
+| 1 | UTC canonical, IST projections | **Already satisfied** (D7). `timestamptz` everywhere + precomputed `local_date`. Verified in the migration: 40 `timestamptz` columns, 13 `date`, zero naive `timestamp`. |
+| 2 | Export-ready, no vendor lock-in | **Already satisfied.** Plain PostgreSQL, no proprietary service, no managed-platform coupling. `pg_dump` is a complete export today. Prisma is a client, not a storage format, and the raw-SQL analytics path means it can be dropped without a data migration. |
+| 3 | Sanitised JSONB provider metadata | **Schema change** - see D18. |
+| 4 | Distinguish zero / missing / partial / unavailable | **Schema change** - see D16 and D19. |
+| 5 | Track earliest/latest synced dates and gaps | **Schema change** - see D19. |
+| 6 | General-purpose, not developer-specific | **Schema change** - see D16 and D17. |
+| 7 | Public endpoints use field allowlists | **Already satisfied in principle** (D11), now implemented as `src/http/serializers/public.ts`. Strengthened beyond the requirement: see the note below. |
+| 8 | Tests for the five named areas | Implemented; 160 tests. |
+| 9 | Verified versions, exact pins, lockfile, real migration verification | Implemented; `bun run db:verify`. Two toolchain traps found - see F12/F14. |
+| 10 | No Redis/queues/microservices | Honoured. The only infrastructure is PostgreSQL. Rate limiting is an in-process Map; the scheduler will be an in-process timer. |
+
+### New decisions
+
+**D16 - `daily_metrics` is narrow (key-value), not wide (one column per
+metric).** The Phase 1 design had `daily_activity` with `commit_count`,
+`problems_solved_count`, `coding_seconds` and so on. That table is
+domain-locked: adding Spotify means `ALTER TABLE` per metric, forever. It is now
+`(provider, date, metric_key, value, unit)`, where `metric_key` is the same
+string documented in METRICS.md. Adding a new data source needs **no migration**.
+*Cost, stated plainly:* no compile-time column names, and "top N metrics for a
+day" becomes a pivot rather than a row read. Keys are validated against a
+code-side registry instead of by the database.
+
+Also: **a missing row means "no data", never zero.** Rows are written only for
+days with activity, and the API resolves absence against `provider_coverage`
+before answering - which is what makes requirement 4 enforceable rather than
+aspirational.
+
+**D17 - open vocabularies where the domain will grow, enums where it will not.**
+`ActivityEvent.type` and `ProviderCoverage.capability` are `String`, validated by
+a registry in code: types and capabilities proliferate per domain
+(`track_played`, `workout`, `transaction`) and should never need a migration.
+`ActivityDomain` stays an enum because it is a small closed taxonomy, and
+`Provider` stays an enum because adding a provider means shipping adapter code
+anyway - an enum value in the same migration costs nothing and buys type safety
+on the column most queries filter by.
+
+This is the shape of the whole answer to requirement 6: **a domain-independent
+core with a domain-specific periphery.** `activity_events`, `daily_metrics`,
+`metric_snapshots`, `integrations`, `provider_coverage` and the sync tables know
+nothing about commits. `github_*`, `problems`, `contests` and `coding_*` are
+deliberately domain-specific and are where fidelity lives. `src/providers/types.ts`
+contains no reference to commits or repositories; `quantity` + `unit` carries a
+commit (1 count), a coding session (5400 seconds), a run (7.2 km) or a
+transaction (420 INR) through the same pipeline.
+
+**D18 - sanitised JSONB, never raw responses.** `provider_metadata` columns on
+`github_repositories`, `problem_submissions`, `contest_participations`,
+`coding_day_summaries` and `activity_events`. Everything written there passes
+through `sanitizeMetadata()`, which **drops** secret-looking keys rather than
+masking them (a mask still records that a credential existed, and its shape),
+masks credential-shaped substrings in surviving strings, and caps depth, array
+length, string length and total size at 8 KiB. The cap is the point: "keep the
+raw payload" is how a database quietly becomes a credential store and a disk
+problem. Callers receive the list of dropped keys so the sync log can record
+that sanitisation happened instead of discarding data silently.
+
+**D19 - explicit coverage tracking.** `provider_coverage` (per provider per
+capability: earliest/latest synced date, whether backfill completed, and *why*
+history stops where it does) plus `coverage_gaps` (unresolved holes with a
+reason from `CoverageGapReason`). This is what lets a response say "WakaTime
+only has 14 days because you are on the free plan" instead of showing a flat
+line that looks like inactivity. `src/lib/completeness.ts` resolves a requested
+range against coverage and gaps into one of `OK`, `NO_ACTIVITY`, `NO_DATA`,
+`PARTIAL`, `NEVER_SYNCED`, `NOT_CONFIGURED`, `PROVIDER_UNAVAILABLE`, and
+`asNumberOrNull()` is the enforcement point: aggregation code must pass a status
+through it to get a number out, so it cannot emit a zero for an unknown range by
+accident. Both `CHECK` constraints guarding date ordering are in the migration.
+
+### Requirement 7, strengthened
+
+The requirement asked for field allowlists rather than record filtering. The
+implementation does **both**, because each catches a different leak:
+
+- Record filtering alone publishes every column of a public row - including
+  columns a future migration adds.
+- Field allowlisting alone publishes a private row's allowlisted fields.
+
+So `toPublicRepositories()` drops `isPrivate` rows *and* picks fields
+explicitly. One deliberate extra: `title`, `description` and `url` are **not**
+in the public activity allowlist at all. For a commit those are the message and
+a link to it, which is exactly the leak requirement 7 names. Private activity
+can still be *counted*; it is never *described*. The unit tests feed these
+functions objects seeded with undeclared sensitive keys and assert they are
+absent from the output.
+
+### Known trade-offs carried forward
+
+- **Rate limiting is per-process and per-IP.** It runs *before* authentication
+  deliberately: if it ran after, an attacker guessing API keys would be rejected
+  by auth without consuming quota, leaving key-guessing unthrottled. The cost is
+  that it keys on IP rather than key id, and that counters reset on restart.
+  Both are correct for a single-user single-instance service; horizontal scaling
+  would require a shared store.
+- **`APP_TIMEZONE` is baked into stored `local_date` values.** Changing it needs
+  the projection rebuild (Phase 5), not just an env edit.
+- **`daily_metrics` and `metric_snapshots` look similar but differ in
+  lifecycle.** The first is derived and is wiped and rebuilt by the projection
+  job; the second is captured and irreplaceable. The rebuild job must never
+  truncate `metric_snapshots`.
