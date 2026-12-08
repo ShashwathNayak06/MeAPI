@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Secrets — only .env.example is tracked
+.env
+.env.*
+!.env.example
+
+# Generated Prisma client (rebuilt by `prisma generate`)
+src/generated/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Logs
+*.log
+logs/
+
+# Test / coverage artifacts
+coverage/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

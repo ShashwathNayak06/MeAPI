@@ -1,0 +1,202 @@
+# Metric definitions
+
+Every number this API returns has exactly one definition, recorded here and
+referenced by a stable `metricKey`. Responses list the keys they used in
+`meta.definitions`, so any figure can be traced back to its formula.
+
+Three rules hold throughout:
+
+1. **Nothing is invented.** If a provider does not expose a statistic, the field
+   is `null` with a reason — never `0`. (`userContestRanking` returns `null` for
+   users who never competed; that stays `null`.)
+2. **Derived values are labelled.** Anything computed by us rather than reported
+   by the provider says so.
+3. **None of these measure productivity.** Commit counts, contribution counts and
+   coding hours measure *recorded activity*: how much of the work happened to
+   pass through a tracked tool. A day of design, review, reading or debugging can
+   produce one commit and zero tracked hours. These metrics are useful for
+   trends in observable output; they are not a measure of value delivered, and
+   the API does not aggregate them into any "productivity score".
+
+Each metric below is `definitionVersion: 1`. Changing a formula bumps the
+version so historical `metric_snapshots` stay interpretable.
+
+---
+
+## GitHub
+
+### `github.contributions.count`
+Sum of `github_contribution_days.total_contributions` over the range.
+**Source:** GitHub's own contribution calendar (GraphQL `contributionsCollection`).
+**Includes:** commits to default branches, opened issues, opened PRs, PR reviews,
+and `restrictedContributions` (private activity the token cannot itemize).
+**Not the same as commits** — see the note below.
+
+### `github.commits.count`
+`COUNT(*)` over `github_commits` in the range.
+**Source:** commits we actually fetched per repository.
+**Excludes:** commits in repositories not synced, commits outside the branches we
+walk, and — when `exclude_merges=true` (the default for this metric) — merge
+commits (`parent_count > 1`), since a merge authors no new work.
+
+> **Why these two differ, and why neither is "wrong".**
+> The calendar counts contribution *events* across all of GitHub, including
+> private repos we may not be able to read in detail, and excludes commits on
+> non-default branches. Our commit table counts *commit objects* we were able to
+> fetch. Mixing them produces the classic "my dashboard says 1,200 commits but
+> GitHub says 1,450 contributions" bug. MeAPI stores them in separate tables
+> (decision D5) and never derives one from the other. When you want "what GitHub
+> shows on my profile", use `github.contributions.count`.
+
+### `github.commits.net_lines`
+`SUM(additions) - SUM(deletions)`. Reported alongside `added` and `deleted`
+separately, never as a standalone quality signal. Null for commits where GitHub
+did not return stats.
+
+### `github.languages.share`
+For each language: `SUM(bytes) / SUM(all bytes)` across
+`github_repository_languages`.
+**Weighting:** by **bytes of code**, not repository count — one abandoned
+one-file repo should not weigh the same as a large active one.
+Filters: forks excluded by default (`is_fork = false`); private repos included in
+private responses only. A secondary variant, `github.languages.share_by_repo`
+(count of repos where the language is primary), is available and labelled.
+
+### `github.repositories.stars`
+`SUM(stargazer_count)` over non-fork repositories. A point-in-time value from the
+last sync, also snapshotted into `metric_snapshots` so it can be trended (D8).
+
+---
+
+## Problem solving (LeetCode + Codeforces)
+
+### `problems.solved.unique`
+`COUNT(DISTINCT problem_id)` where `is_accepted = true`.
+**This is the headline "problems solved" number.** Solving one problem five times
+counts once. Per-difficulty variants (`problems.solved.easy|medium|hard`) use the
+same rule filtered on `problems.difficulty`.
+
+### `problems.solved.first_accepted_in_range`
+Problems whose **first ever** accepted submission falls inside the range. This is
+the correct metric for "how many problems did I solve this week" — it excludes
+re-solving something from last year, which `problems.solved.unique` over a range
+would otherwise count as new.
+`daily_activity.problems_solved_count` is built on this definition.
+
+### `problems.submissions.count` / `problems.submissions.accepted`
+Raw submission counts from `problem_submissions`. Includes repeats; this is
+attempt volume, not problems solved.
+
+### `problems.acceptance_rate`
+`accepted submissions / total submissions`, reported **per provider only**.
+Never averaged across judges — Codeforces and LeetCode have different retry
+cultures and verdict semantics, so a blended rate is meaningless.
+`null` when the denominator is 0.
+
+### LeetCode `count` vs `submissions`
+LeetCode's `acSubmissionNum` returns both. We expose them distinctly:
+`leetcode.solved.unique` ← `count` (unique problems accepted);
+`leetcode.accepted.submissions` ← `submissions` (accepted submission count).
+
+### `problems.topics.coverage`
+Per tag: number of distinct solved problems carrying that tag, plus that tag's
+share of all solved problems.
+**Important caveat, surfaced in the response:** a problem has many tags, so these
+counts **sum to more than the total solved** and are not a partition.
+For Codeforces, tags come from `problemset.problems`, because submission payloads
+can carry an empty `tags` array (finding F5).
+For LeetCode, only an aggregate per-tag count is available (`tagProblemCounts`);
+it is stored and labelled as provider-reported, not per-submission derived.
+
+### `problems.topics.neglected`
+Tags ranked by `solved_count` ascending, restricted to tags with at least
+`minProblemsAvailable` problems on the judge, so an obscure tag with three total
+problems doesn't dominate the "neglected" list. This is explicitly a **heuristic
+over recorded solves**, not a judgement about what you should study.
+
+---
+
+## Contests and rating
+
+### `contests.rating.current`
+`new_rating` of the most recent `contest_participations` row for the provider,
+ordered by `participated_at`. Derived by query, not stored (D6).
+`null` if the user has never been rated.
+
+### `contests.rating.max`
+`MAX(new_rating)`. For Codeforces this is cross-checked against `user.info`'s own
+`maxRating`; a mismatch is logged as potential drift rather than silently
+resolved.
+
+### `contests.rating.history`
+The `(participated_at, old_rating, new_rating, rating_change, rank)` series.
+Codeforces provides this fully. LeetCode provides current rating reliably and
+history only partially — gaps are returned as gaps.
+
+---
+
+## Coding time (WakaTime)
+
+### `coding.seconds`
+`SUM(coding_day_summaries.total_seconds)` over the range, by local date.
+**Source:** WakaTime daily summaries — editor-tracked time only.
+**Measures:** time the editor was active with heartbeats, subject to WakaTime's
+own idle timeout. It is not hours worked, and it does not include time spent
+reading, in review, on a whiteboard, or in any untracked editor.
+Days where `is_finalized = false` may still grow; responses flag this.
+
+### `coding.languages.share` / `coding.projects.share` / `coding.editors.share`
+`SUM(seconds)` per `coding_breakdowns.name` for the matching dimension, divided
+by the range total. Distinct from `github.languages.share`, which is weighted by
+bytes committed rather than time spent — the two legitimately disagree and both
+are reported.
+
+---
+
+## Streaks and activity
+
+### `activity.streak.current` / `activity.streak.longest`
+A **day** counts as active if, for that `local_date`, any provider has a
+`daily_activity` row with a non-zero counter among: `commit_count`,
+`contribution_count`, `submission_count`, `coding_seconds`, `pull_request_count`,
+`contest_count`.
+
+- Days are **local** dates from `profiles.timezone` (decision D7).
+- The current streak counts back from **today**, and is *not* broken by today
+  being empty — today is still in progress, so the walk starts at the most
+  recent day with activity if that day is today or yesterday. If the last active
+  day is older than yesterday, the current streak is `0`.
+- Longest streak scans all history.
+- Variants are available per provider (`github.streak.current`,
+  `problems.streak.current`) using only that provider's counters. The
+  provider-specific streak is **not** compared to platform-reported streaks
+  (LeetCode's `userCalendar.streak` is stored separately as provider-reported,
+  because its day boundary is LeetCode's, not yours).
+
+### `activity.most_active_weekday`
+`AVG` of daily event counts grouped by `EXTRACT(DOW FROM local_date)`.
+Uses the **mean per occurrence of that weekday**, not the total, so a range
+containing five Mondays and four Tuesdays doesn't bias toward Monday.
+
+### `activity.heatmap`
+One cell per local date: per-provider counters plus a total event count. Dates
+with no activity are returned explicitly as zero, so the client needn't infer
+gaps.
+
+---
+
+## Comparison and trends
+
+### `analytics.comparison.period_over_period`
+Each metric computed over the requested range and the immediately preceding
+range **of equal length**, with absolute and percentage change.
+- Percentage change is `null` when the previous value is `0` — not `100%` and not
+  `Infinity`.
+- Comparisons flag `partialPeriod: true` when the current range includes today,
+  because an in-progress period is not comparable to a completed one. This is the
+  second-most-common bug in self-tracking dashboards, after D5.
+
+### `analytics.trends`
+Per-bucket (`DAY`/`WEEK`/`MONTH`) series for a metric, plus a simple moving
+average over `window` buckets. No forecasting, no smoothing beyond the stated
+moving average, and the window size is always echoed in the response.

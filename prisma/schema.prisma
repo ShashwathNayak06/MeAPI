@@ -1,0 +1,719 @@
+// MeAPI - Personal Data API
+// Schema design rationale lives in docs/ARCHITECTURE.md (section 5).
+//
+// Conventions enforced throughout this file:
+//   * All instants are `DateTime @db.Timestamptz(3)` and stored in UTC.
+//   * Every row that aggregates into a human "day" also carries a precomputed
+//     `localDate @db.Date` (decision D7).
+//   * Every externally-sourced row carries a provider-scoped natural key so
+//     re-syncing the same window is idempotent (decision D2).
+//   * Models map to snake_case plural tables so hand-written analytics SQL
+//     reads naturally.
+
+// Prisma 7 generates a pure-TypeScript client (no Rust query engine binary),
+// which is why this project pins 7.x: it loads cleanly under Bun and keeps the
+// Docker image small. Verified against prisma@7.10.1.
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+// In Prisma 7 the connection URL is NOT allowed here. Prisma Migrate reads it
+// from prisma.config.ts, and PrismaClient receives it via the `pg` driver
+// adapter at runtime. See docs/ARCHITECTURE.md decision D14.
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Provider {
+  GITHUB
+  LEETCODE
+  CODEFORCES
+  WAKATIME
+}
+
+enum SyncMode {
+  FULL_BACKFILL
+  INCREMENTAL
+}
+
+enum SyncTrigger {
+  SCHEDULED
+  MANUAL
+  STARTUP
+}
+
+enum SyncStatus {
+  PENDING
+  RUNNING
+  SUCCESS
+  PARTIAL_SUCCESS // provider reachable, but some capability degraded
+  FAILED
+  SKIPPED // lock held, integration disabled, or inside backoff window
+}
+
+enum LogLevel {
+  DEBUG
+  INFO
+  WARN
+  ERROR
+}
+
+enum ActivityType {
+  COMMIT
+  PULL_REQUEST
+  ISSUE
+  CODE_REVIEW
+  PROBLEM_SOLVED
+  SUBMISSION
+  CONTEST
+  CODING_SESSION
+}
+
+enum Difficulty {
+  EASY
+  MEDIUM
+  HARD
+  UNKNOWN
+}
+
+enum SubmissionVerdict {
+  ACCEPTED
+  WRONG_ANSWER
+  TIME_LIMIT_EXCEEDED
+  MEMORY_LIMIT_EXCEEDED
+  RUNTIME_ERROR
+  COMPILE_ERROR
+  PARTIAL
+  PENDING
+  OTHER
+}
+
+enum PullRequestState {
+  OPEN
+  CLOSED
+  MERGED
+}
+
+enum IssueState {
+  OPEN
+  CLOSED
+}
+
+enum BreakdownDimension {
+  LANGUAGE
+  PROJECT
+  EDITOR
+  OPERATING_SYSTEM
+  CATEGORY
+  MACHINE
+}
+
+enum Granularity {
+  DAY
+  WEEK
+  MONTH
+  YEAR
+  ALL_TIME
+}
+
+// ---------------------------------------------------------------------------
+// Identity, configuration, access control
+// ---------------------------------------------------------------------------
+
+/// Singleton row describing the owner of this API. The initial migration adds a
+/// CHECK constraint pinning id = 1 so a second profile cannot be created by
+/// accident - this is deliberately a single-user system.
+model Profile {
+  id            Int      @id @default(1)
+  displayName   String   @map("display_name")
+  headline      String?
+  bio           String?  @db.Text
+  email         String?
+  avatarUrl     String?  @map("avatar_url")
+  locationLabel String?  @map("location_label")
+  websiteUrl    String?  @map("website_url")
+  /// IANA timezone used to derive every `local_date` in this database.
+  /// Seeded from APP_TIMEZONE; this default is the agreed value (decision D7).
+  timezone      String   @default("Asia/Kolkata")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("profiles")
+}
+
+/// Per-provider configuration plus sync watermark and health state. The sync
+/// engine reads `enabled`, `backoffUntil` and `cursor` from here; it never
+/// hardcodes provider behaviour.
+model Integration {
+  id       String   @id @default(cuid())
+  provider Provider @unique
+  enabled  Boolean  @default(false)
+
+  /// Handle/username on the external service (GitHub login, CF handle, ...).
+  externalUsername String? @map("external_username")
+  displayLabel     String? @map("display_label")
+
+  syncIntervalMinutes Int @default(360) @map("sync_interval_minutes")
+
+  lastAttemptedSyncAt  DateTime? @map("last_attempted_sync_at") @db.Timestamptz(3)
+  lastSuccessfulSyncAt DateTime? @map("last_successful_sync_at") @db.Timestamptz(3)
+  /// Opaque provider-defined incremental watermark (ISO instant, submission id,
+  /// GraphQL cursor...). Interpreted only by the owning adapter.
+  cursor               String?   @db.Text
+  consecutiveFailures  Int       @default(0) @map("consecutive_failures")
+  /// Set by the exponential-backoff calculator; the scheduler skips until then.
+  backoffUntil         DateTime? @map("backoff_until") @db.Timestamptz(3)
+  lastErrorMessage     String?   @map("last_error_message") @db.Text
+
+  /// Non-secret provider options (capabilities to sync, backfill start date).
+  /// Credentials never live here - they stay in environment variables.
+  settings Json @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  syncJobs SyncJob[]
+
+  @@map("integrations")
+}
+
+/// Personal API keys. The raw key is shown once at creation and never stored.
+/// `keyPrefix` is a non-secret lookup handle; `keyHash` is SHA-256 of the full
+/// key (decision D10 explains why a fast hash is the right choice here).
+model ApiKey {
+  id         String    @id @default(cuid())
+  name       String
+  keyPrefix  String    @unique @map("key_prefix")
+  keyHash    String    @unique @map("key_hash")
+  scopes     String[]  @default([])
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz(3)
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz(3)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(3)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("api_keys")
+}
+
+// ---------------------------------------------------------------------------
+// Synchronization bookkeeping
+// ---------------------------------------------------------------------------
+
+/// One row per sync attempt per provider. The initial migration adds a partial
+/// unique index (WHERE status = 'RUNNING') so at most one job per provider can
+/// be RUNNING. Prisma cannot express partial indexes, so that is raw SQL.
+model SyncJob {
+  id       String      @id @default(cuid())
+  provider Provider
+  mode     SyncMode
+  trigger  SyncTrigger
+  status   SyncStatus  @default(PENDING)
+  attempt  Int         @default(1)
+
+  /// Half-open window actually requested from the provider, for auditability.
+  windowStart  DateTime? @map("window_start") @db.Timestamptz(3)
+  windowEnd    DateTime? @map("window_end") @db.Timestamptz(3)
+  cursorBefore String?   @map("cursor_before") @db.Text
+  cursorAfter  String?   @map("cursor_after") @db.Text
+
+  startedAt  DateTime? @map("started_at") @db.Timestamptz(3)
+  finishedAt DateTime? @map("finished_at") @db.Timestamptz(3)
+  durationMs Int?      @map("duration_ms")
+
+  requestCount   Int @default(0) @map("request_count")
+  recordsFetched Int @default(0) @map("records_fetched")
+  recordsCreated Int @default(0) @map("records_created")
+  recordsUpdated Int @default(0) @map("records_updated")
+  recordsSkipped Int @default(0) @map("records_skipped")
+
+  /// Stable machine-readable failure class (RATE_LIMITED, UNAUTHORIZED, ...).
+  errorKind    String? @map("error_kind")
+  errorMessage String? @map("error_message") @db.Text
+  /// Capabilities that could not be synced, for PARTIAL_SUCCESS runs.
+  degradedCapabilities String[] @default([]) @map("degraded_capabilities")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  integrationId String?      @map("integration_id")
+  integration   Integration? @relation(fields: [integrationId], references: [id], onDelete: SetNull)
+  logs          SyncLog[]
+
+  @@index([provider, createdAt(sort: Desc)])
+  @@index([status])
+  @@map("sync_jobs")
+}
+
+model SyncLog {
+  id        String   @id @default(cuid())
+  syncJobId String   @map("sync_job_id")
+  provider  Provider
+  level     LogLevel
+  step      String
+  message   String   @db.Text
+  /// Structured context. Passed through the redaction helper before write.
+  meta      Json?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  syncJob SyncJob @relation(fields: [syncJobId], references: [id], onDelete: Cascade)
+
+  @@index([syncJobId, createdAt])
+  @@index([provider, level, createdAt(sort: Desc)])
+  @@map("sync_logs")
+}
+
+// ---------------------------------------------------------------------------
+// GitHub
+// ---------------------------------------------------------------------------
+
+model GithubRepository {
+  id String @id @default(cuid())
+  /// GitHub's own node id - the rename-proof identity key.
+  externalId String @unique @map("external_id")
+  /// Current "owner/name". Mutable, so it is unique but not the identity key.
+  nameWithOwner String @unique @map("name_with_owner")
+  name          String
+  ownerLogin    String @map("owner_login")
+
+  isPrivate  Boolean @default(false) @map("is_private")
+  isFork     Boolean @default(false) @map("is_fork")
+  isArchived Boolean @default(false) @map("is_archived")
+
+  description     String?  @db.Text
+  primaryLanguage String?  @map("primary_language")
+  homepageUrl     String?  @map("homepage_url")
+  htmlUrl         String   @map("html_url")
+  topics          String[] @default([])
+
+  stargazerCount Int     @default(0) @map("stargazer_count")
+  forkCount      Int     @default(0) @map("fork_count")
+  watcherCount   Int     @default(0) @map("watcher_count")
+  openIssueCount Int     @default(0) @map("open_issue_count")
+  diskUsageKb    Int     @default(0) @map("disk_usage_kb")
+  defaultBranch  String? @map("default_branch")
+
+  repoCreatedAt DateTime? @map("repo_created_at") @db.Timestamptz(3)
+  repoUpdatedAt DateTime? @map("repo_updated_at") @db.Timestamptz(3)
+  pushedAt      DateTime? @map("pushed_at") @db.Timestamptz(3)
+
+  lastSyncedAt DateTime  @default(now()) @map("last_synced_at") @db.Timestamptz(3)
+  /// Per-repository commit watermark so incremental syncs can use `since=`.
+  commitCursor DateTime? @map("commit_cursor") @db.Timestamptz(3)
+
+  commits      GithubCommit[]
+  languages    GithubRepositoryLanguage[]
+  pullRequests GithubPullRequest[]
+  issues       GithubIssue[]
+
+  @@index([isPrivate])
+  @@index([pushedAt(sort: Desc)])
+  @@map("github_repositories")
+}
+
+/// Byte counts per language per repository. Required because a single
+/// `primaryLanguage` badly misrepresents real language usage (decision D12).
+model GithubRepositoryLanguage {
+  id           String @id @default(cuid())
+  repositoryId String @map("repository_id")
+  languageName String @map("language_name")
+  bytes        BigInt
+
+  repository GithubRepository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  @@unique([repositoryId, languageName])
+  @@index([languageName])
+  @@map("github_repository_languages")
+}
+
+/// Actual commit rows we fetched. Deliberately NOT the source of contribution
+/// counts - see GithubContributionDay and decision D5.
+model GithubCommit {
+  id           String @id @default(cuid())
+  repositoryId String @map("repository_id")
+  /// A SHA is unique per repository, not globally (forks share SHAs).
+  sha          String
+
+  /// First line of the commit message only; full bodies can carry secrets.
+  messageHeadline String    @map("message_headline") @db.Text
+  committedAt     DateTime  @map("committed_at") @db.Timestamptz(3)
+  authoredAt      DateTime? @map("authored_at") @db.Timestamptz(3)
+  localDate       DateTime  @map("local_date") @db.Date
+
+  additions     Int?
+  deletions     Int?
+  changedFiles  Int?    @map("changed_files")
+  parentCount   Int     @default(1) @map("parent_count")
+  isMergeCommit Boolean @default(false) @map("is_merge_commit")
+
+  authorLogin String? @map("author_login")
+  /// SHA-256 of the author email. The raw address is never stored.
+  authorEmailHash String? @map("author_email_hash")
+  htmlUrl         String  @map("html_url")
+
+  repository GithubRepository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  @@unique([repositoryId, sha])
+  @@index([committedAt(sort: Desc)])
+  @@index([localDate])
+  @@map("github_commits")
+}
+
+/// The contribution calendar, straight from the GraphQL contributionsCollection.
+/// This is the authoritative "contributions" number and is NOT derivable from
+/// github_commits (decision D5).
+model GithubContributionDay {
+  date               DateTime @id @db.Date
+  totalContributions Int      @map("total_contributions")
+
+  commitContributions            Int @default(0) @map("commit_contributions")
+  issueContributions             Int @default(0) @map("issue_contributions")
+  pullRequestContributions       Int @default(0) @map("pull_request_contributions")
+  pullRequestReviewContributions Int @default(0) @map("pull_request_review_contributions")
+  /// Contributions in private repos the token cannot read in detail.
+  restrictedContributions        Int @default(0) @map("restricted_contributions")
+
+  /// Which 1-year query window produced this row (the API caps ranges at 1y).
+  sourceWindowStart DateTime @map("source_window_start") @db.Date
+  syncedAt          DateTime @default(now()) @map("synced_at") @db.Timestamptz(3)
+
+  @@map("github_contribution_days")
+}
+
+model GithubPullRequest {
+  id           String  @id @default(cuid())
+  externalId   String  @unique @map("external_id")
+  repositoryId String? @map("repository_id")
+  /// Denormalized so PRs on repositories we never synced stay reportable.
+  repoNameWithOwner String @map("repo_name_with_owner")
+
+  number  Int
+  title   String           @db.Text
+  state   PullRequestState
+  isDraft Boolean          @default(false) @map("is_draft")
+  merged  Boolean          @default(false)
+
+  additions    Int @default(0)
+  deletions    Int @default(0)
+  changedFiles Int @default(0) @map("changed_files")
+  commentCount Int @default(0) @map("comment_count")
+
+  openedAt      DateTime  @map("opened_at") @db.Timestamptz(3)
+  closedAt      DateTime? @map("closed_at") @db.Timestamptz(3)
+  mergedAt      DateTime? @map("merged_at") @db.Timestamptz(3)
+  localDate     DateTime  @map("local_date") @db.Date
+  htmlUrl       String    @map("html_url")
+  isPrivateRepo Boolean   @default(false) @map("is_private_repo")
+
+  repository GithubRepository? @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+
+  @@index([openedAt(sort: Desc)])
+  @@index([state])
+  @@index([localDate])
+  @@map("github_pull_requests")
+}
+
+model GithubIssue {
+  id                String  @id @default(cuid())
+  externalId        String  @unique @map("external_id")
+  repositoryId      String? @map("repository_id")
+  repoNameWithOwner String  @map("repo_name_with_owner")
+
+  number       Int
+  title        String     @db.Text
+  state        IssueState
+  commentCount Int        @default(0) @map("comment_count")
+
+  openedAt      DateTime  @map("opened_at") @db.Timestamptz(3)
+  closedAt      DateTime? @map("closed_at") @db.Timestamptz(3)
+  localDate     DateTime  @map("local_date") @db.Date
+  htmlUrl       String    @map("html_url")
+  isPrivateRepo Boolean   @default(false) @map("is_private_repo")
+
+  repository GithubRepository? @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+
+  @@index([openedAt(sort: Desc)])
+  @@index([localDate])
+  @@map("github_issues")
+}
+
+// ---------------------------------------------------------------------------
+// Competitive programming - shared by LeetCode and Codeforces
+// ---------------------------------------------------------------------------
+
+/// A problem on any judge. Identity is (provider, externalId), where externalId
+/// is `titleSlug` for LeetCode and "<contestId>-<index>" for Codeforces, which
+/// exposes no global problem id (decision D4).
+model Problem {
+  id         String   @id @default(cuid())
+  provider   Provider
+  externalId String   @map("external_id")
+
+  title String
+  slug  String?
+  url   String?
+
+  /// LeetCode-style bucket. UNKNOWN when the judge publishes none.
+  difficulty Difficulty @default(UNKNOWN)
+  /// Codeforces numeric difficulty. NULL means unrated - never 0.
+  ratingValue Int? @map("rating_value")
+
+  contestExternalId String? @map("contest_external_id")
+  problemIndex      String? @map("problem_index")
+  metadata          Json    @default("{}")
+
+  firstSeenAt DateTime @default(now()) @map("first_seen_at") @db.Timestamptz(3)
+
+  tags        ProblemTag[]
+  submissions ProblemSubmission[]
+
+  @@unique([provider, externalId])
+  @@index([provider, difficulty])
+  @@index([provider, ratingValue])
+  @@map("problems")
+}
+
+model Tag {
+  id       String   @id @default(cuid())
+  provider Provider
+  slug     String
+  name     String
+
+  problems ProblemTag[]
+
+  @@unique([provider, slug])
+  @@map("tags")
+}
+
+/// Explicit join table (not an implicit m-n relation) so the association can
+/// later record its source or carry counters without a data migration.
+model ProblemTag {
+  problemId String @map("problem_id")
+  tagId     String @map("tag_id")
+
+  problem Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+  tag     Tag     @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([problemId, tagId])
+  @@index([tagId])
+  @@map("problem_tags")
+}
+
+model ProblemSubmission {
+  id       String   @id @default(cuid())
+  provider Provider
+  /// The judge's own submission id. Codeforces returns a stable integer;
+  /// LeetCode returns one on recentAcSubmissionList. Makes re-sync idempotent.
+  externalId String  @map("external_id")
+  problemId  String? @map("problem_id")
+
+  submittedAt DateTime @map("submitted_at") @db.Timestamptz(3)
+  localDate   DateTime @map("local_date") @db.Date
+
+  verdict SubmissionVerdict
+  /// The judge's original verdict string, so normalization is never lossy.
+  rawVerdict String  @map("raw_verdict")
+  isAccepted Boolean @map("is_accepted")
+
+  language        String?
+  runtimeMs       Int?    @map("runtime_ms")
+  memoryBytes     BigInt? @map("memory_bytes")
+  passedTestCount Int?    @map("passed_test_count")
+
+  contestExternalId String? @map("contest_external_id")
+  participantType   String? @map("participant_type")
+  url               String?
+
+  problem Problem? @relation(fields: [problemId], references: [id], onDelete: SetNull)
+
+  @@unique([provider, externalId])
+  @@index([provider, submittedAt(sort: Desc)])
+  @@index([localDate])
+  @@index([provider, isAccepted])
+  @@map("problem_submissions")
+}
+
+model Contest {
+  id         String   @id @default(cuid())
+  provider   Provider
+  externalId String   @map("external_id")
+
+  name            String
+  startedAt       DateTime? @map("started_at") @db.Timestamptz(3)
+  durationSeconds Int?      @map("duration_seconds")
+  url             String?
+
+  participation ContestParticipation?
+
+  @@unique([provider, externalId])
+  @@index([provider, startedAt(sort: Desc)])
+  @@map("contests")
+}
+
+/// One row per contest actually entered. Rating history IS this table ordered
+/// by participatedAt - a separate rating-history table would duplicate the same
+/// facts and could drift from it (decision D6).
+model ContestParticipation {
+  id        String   @id @default(cuid())
+  provider  Provider
+  contestId String   @unique @map("contest_id")
+
+  rank           Int?
+  oldRating      Int? @map("old_rating")
+  newRating      Int? @map("new_rating")
+  ratingChange   Int? @map("rating_change")
+  problemsSolved Int? @map("problems_solved")
+  totalProblems  Int? @map("total_problems")
+  /// LeetCode reports this; Codeforces does not.
+  topPercentage  Decimal? @map("top_percentage") @db.Decimal(6, 3)
+
+  participatedAt DateTime @map("participated_at") @db.Timestamptz(3)
+  localDate      DateTime @map("local_date") @db.Date
+
+  contest Contest @relation(fields: [contestId], references: [id], onDelete: Cascade)
+
+  @@index([provider, participatedAt])
+  @@map("contest_participations")
+}
+
+// ---------------------------------------------------------------------------
+// Coding time (WakaTime)
+// ---------------------------------------------------------------------------
+
+/// One row per provider per local day of tracked coding time.
+model CodingDaySummary {
+  id       String   @id @default(cuid())
+  provider Provider
+  date     DateTime @db.Date
+
+  totalSeconds Int @map("total_seconds")
+  /// The provider's own human string, kept verbatim for display parity.
+  humanReadableTotal String? @map("human_readable_total")
+  /// False while the provider may still append heartbeats to this day.
+  isFinalized Boolean  @default(false) @map("is_finalized")
+  syncedAt    DateTime @default(now()) @map("synced_at") @db.Timestamptz(3)
+
+  breakdowns CodingBreakdown[]
+
+  @@unique([provider, date])
+  @@index([date(sort: Desc)])
+  @@map("coding_day_summaries")
+}
+
+/// Generic per-dimension split of a day's coding time (language/project/editor/
+/// OS/category). One table with a `dimension` enum instead of five parallel
+/// tables (decision D13).
+model CodingBreakdown {
+  id        String             @id @default(cuid())
+  summaryId String             @map("summary_id")
+  dimension BreakdownDimension
+  name      String
+  seconds   Int
+  percent   Decimal?           @db.Decimal(6, 3)
+
+  summary CodingDaySummary @relation(fields: [summaryId], references: [id], onDelete: Cascade)
+
+  @@unique([summaryId, dimension, name])
+  @@index([dimension, name])
+  @@map("coding_breakdowns")
+}
+
+// ---------------------------------------------------------------------------
+// Unified activity (derived projections) and metric history
+// ---------------------------------------------------------------------------
+
+/// Unified timeline. Fully DERIVED from the provider tables above and
+/// rebuildable from them; the provider tables remain the source of truth
+/// (decision D1). sourceTable/sourceId preserve lineage back to the origin row.
+model ActivityEvent {
+  id       String       @id @default(cuid())
+  provider Provider
+  type     ActivityType
+  /// Natural key within (provider, type): commit sha, submission id, etc.
+  externalRef String @map("external_ref")
+
+  occurredAt DateTime @map("occurred_at") @db.Timestamptz(3)
+  localDate  DateTime @map("local_date") @db.Date
+
+  title       String  @db.Text
+  description String? @db.Text
+  url         String?
+
+  /// Natural unit of the event: 1 for a commit, seconds for a coding session.
+  quantity Decimal @default(1) @db.Decimal(14, 4)
+  unit     String  @default("count")
+
+  /// True when the event originates from a private repo or non-public source.
+  /// Public endpoints filter on this column rather than on ad-hoc joins.
+  isPrivate Boolean @default(false) @map("is_private")
+
+  sourceTable String @map("source_table")
+  sourceId    String @map("source_id")
+  metadata    Json   @default("{}")
+
+  @@unique([provider, type, externalRef])
+  @@index([occurredAt(sort: Desc)])
+  @@index([localDate, provider])
+  @@index([provider, type, occurredAt(sort: Desc)])
+  @@index([isPrivate])
+  @@map("activity_events")
+}
+
+/// Pre-aggregated per-day, per-provider counters. Powers heatmaps, streaks and
+/// "today" with a single index scan instead of fanning out across provider
+/// tables. Derived and rebuildable. There is deliberately no "all providers"
+/// sentinel row - totals are summed in SQL, so a stale sentinel can never
+/// disagree with its own parts.
+model DailyActivity {
+  id       String   @id @default(cuid())
+  provider Provider
+  date     DateTime @db.Date
+
+  commitCount Int @default(0) @map("commit_count")
+  /// Mirrors github_contribution_days.total_contributions. Never commit-derived.
+  contributionCount Int @default(0) @map("contribution_count")
+  pullRequestCount  Int @default(0) @map("pull_request_count")
+  issueCount        Int @default(0) @map("issue_count")
+  reviewCount       Int @default(0) @map("review_count")
+
+  submissionCount         Int @default(0) @map("submission_count")
+  acceptedSubmissionCount Int @default(0) @map("accepted_submission_count")
+  /// Problems whose FIRST accepted submission landed on this date.
+  problemsSolvedCount     Int @default(0) @map("problems_solved_count")
+  contestCount            Int @default(0) @map("contest_count")
+
+  codingSeconds Int @default(0) @map("coding_seconds")
+  eventCount    Int @default(0) @map("event_count")
+
+  computedAt DateTime @default(now()) @map("computed_at") @db.Timestamptz(3)
+
+  @@unique([provider, date])
+  @@index([date(sort: Desc)])
+  @@map("daily_activity")
+}
+
+/// Point-in-time captures of metrics that external APIs only ever report as
+/// "current" (total solved, stars, rating). Without this we could never draw a
+/// trend line retroactively (decision D8).
+model MetricSnapshot {
+  id          String      @id @default(cuid())
+  metricKey   String      @map("metric_key")
+  provider    Provider?
+  granularity Granularity
+
+  periodStart DateTime @map("period_start") @db.Date
+  periodEnd   DateTime @map("period_end") @db.Date
+
+  value Decimal @db.Decimal(18, 4)
+  unit  String  @default("count")
+  /// Bumped when a metric formula changes, so older points stay interpretable.
+  definitionVersion Int      @default(1) @map("definition_version")
+  metadata          Json     @default("{}")
+  computedAt        DateTime @default(now()) @map("computed_at") @db.Timestamptz(3)
+
+  @@unique([metricKey, provider, granularity, periodStart])
+  @@index([metricKey, periodStart(sort: Desc)])
+  @@map("metric_snapshots")
+}
