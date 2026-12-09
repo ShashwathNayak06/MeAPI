@@ -48,7 +48,11 @@ export function describeFreshness(
           historyLimitReason: coverage.historyLimitReason,
         };
 
-  if (integration === null || !integration.configured) {
+  // NOT_CONFIGURED only when there is also nothing to report the age of.
+  // If a successful sync happened before the credentials went away, the data
+  // is real and its age is the useful fact; the configuration problem is then
+  // surfaced as DEGRADED below rather than erasing the timestamp.
+  if (integration === null || (!integration.configured && integration.lastSuccessfulSyncAt === null)) {
     return {
       status: "NOT_CONFIGURED",
       lastSuccessfulSyncAt: null,
@@ -77,9 +81,11 @@ export function describeFreshness(
   const intervalSeconds = integration.syncIntervalMinutes * 60;
   const staleness = intervalSeconds > 0 ? ageSeconds / intervalSeconds : null;
 
-  // Degradation outranks staleness: a provider that is erroring is the more
-  // actionable fact, even if the last good sync was recent.
+  // Degradation outranks staleness: a provider that is erroring - or no longer
+  // configured at all - is the more actionable fact, even if the last good
+  // sync was recent.
   const degraded =
+    !integration.configured ||
     integration.consecutiveFailures > 0 ||
     (integration.backoffUntil !== null && integration.backoffUntil.getTime() > now.getTime());
 

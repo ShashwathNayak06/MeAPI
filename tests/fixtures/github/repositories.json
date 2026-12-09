@@ -1,0 +1,177 @@
+{
+  "viewer": {
+    "repositories": {
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": "Y3Vyc29yOjI="
+      },
+      "nodes": [
+        {
+          "id": "R_pub1",
+          "name": "meapi",
+          "nameWithOwner": "octo-dev/meapi",
+          "description": "meapi description",
+          "url": "https://github.com/octo-dev/meapi",
+          "homepageUrl": null,
+          "isPrivate": false,
+          "isFork": false,
+          "isArchived": false,
+          "diskUsage": 1024,
+          "stargazerCount": 12,
+          "forkCount": 2,
+          "createdAt": "2024-01-15T08:00:00Z",
+          "updatedAt": "2026-12-01T08:00:00Z",
+          "pushedAt": "2026-12-07T10:00:00Z",
+          "owner": {
+            "login": "octo-dev"
+          },
+          "primaryLanguage": {
+            "name": "TypeScript"
+          },
+          "defaultBranchRef": {
+            "name": "main"
+          },
+          "repositoryTopics": {
+            "nodes": [
+              {
+                "topic": {
+                  "name": "api"
+                }
+              }
+            ]
+          },
+          "watchers": {
+            "totalCount": 3
+          },
+          "issues": {
+            "totalCount": 2
+          },
+          "languages": {
+            "edges": [
+              {
+                "size": 180000,
+                "node": {
+                  "name": "TypeScript"
+                }
+              },
+              {
+                "size": 2000,
+                "node": {
+                  "name": "Dockerfile"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "R_priv1",
+          "name": "acme-internal-billing",
+          "nameWithOwner": "octo-dev/acme-internal-billing",
+          "description": "acme-internal-billing description",
+          "url": "https://github.com/octo-dev/acme-internal-billing",
+          "homepageUrl": null,
+          "isPrivate": true,
+          "isFork": false,
+          "isArchived": false,
+          "diskUsage": 1024,
+          "stargazerCount": 0,
+          "forkCount": 0,
+          "createdAt": "2024-01-15T08:00:00Z",
+          "updatedAt": "2026-12-01T08:00:00Z",
+          "pushedAt": "2026-12-06T10:00:00Z",
+          "owner": {
+            "login": "octo-dev"
+          },
+          "primaryLanguage": {
+            "name": "Python"
+          },
+          "defaultBranchRef": {
+            "name": "main"
+          },
+          "repositoryTopics": {
+            "nodes": [
+              {
+                "topic": {
+                  "name": "api"
+                }
+              }
+            ]
+          },
+          "watchers": {
+            "totalCount": 3
+          },
+          "issues": {
+            "totalCount": 2
+          },
+          "languages": {
+            "edges": [
+              {
+                "size": 90000,
+                "node": {
+                  "name": "Python"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "R_fork1",
+          "name": "forked-lib",
+          "nameWithOwner": "octo-dev/forked-lib",
+          "description": "forked-lib description",
+          "url": "https://github.com/octo-dev/forked-lib",
+          "homepageUrl": null,
+          "isPrivate": false,
+          "isFork": true,
+          "isArchived": false,
+          "diskUsage": 1024,
+          "stargazerCount": 0,
+          "forkCount": 0,
+          "createdAt": "2024-01-15T08:00:00Z",
+          "updatedAt": "2026-12-01T08:00:00Z",
+          "pushedAt": "2025-05-01T10:00:00Z",
+          "owner": {
+            "login": "octo-dev"
+          },
+          "primaryLanguage": {
+            "name": "Rust"
+          },
+          "defaultBranchRef": {
+            "name": "main"
+          },
+          "repositoryTopics": {
+            "nodes": [
+              {
+                "topic": {
+                  "name": "api"
+                }
+              }
+            ]
+          },
+          "watchers": {
+            "totalCount": 3
+          },
+          "issues": {
+            "totalCount": 2
+          },
+          "languages": {
+            "edges": [
+              {
+                "size": 500000,
+                "node": {
+                  "name": "Rust"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "remaining": 4987,
+    "resetAt": "2026-12-08T15:00:00Z"
+  }
+}

@@ -1,6 +1,7 @@
 import type { Env } from "../config/env.ts";
 import type { PrismaClient } from "../db/client.ts";
 import type { Logger } from "../lib/logger.ts";
+import type { SyncRunner } from "../sync/runner.ts";
 
 /** The authenticated caller, or null on a public endpoint. */
 export interface AuthenticatedKey {
@@ -32,4 +33,10 @@ export interface AppDeps {
   readonly logger: Logger;
   /** Overridable so tests need not wait on real clocks. */
   readonly now?: () => Date;
+  /**
+   * Absent when the process serves reads only. The sync routes then report
+   * 501 rather than disappearing, so the API surface does not depend on
+   * deployment shape.
+   */
+  readonly syncRunner?: SyncRunner;
 }

@@ -46,6 +46,14 @@ and `restrictedContributions` (private activity the token cannot itemize).
 walk, and — when `exclude_merges=true` (the default for this metric) — merge
 commits (`parent_count > 1`), since a merge authors no new work.
 
+### `github.push_events.count` - deliberately NOT collected
+
+GitHub's Events API retains roughly 90 days and 300 events and is documented as
+unsuitable for data integrity. Collecting it would create a metric that can
+never be backfilled or reconciled, so it is omitted rather than half-collected.
+A push event is also not a commit: one push can carry many commits, and a
+force-push can carry none that survive.
+
 > **Why these two differ, and why neither is "wrong".**
 > The calendar counts contribution *events* across all of GitHub, including
 > private repos we may not be able to read in detail, and excludes commits on
@@ -54,6 +62,25 @@ commits (`parent_count > 1`), since a merge authors no new work.
 > GitHub says 1,450 contributions" bug. MeAPI stores them in separate tables
 > (decision D5) and never derives one from the other. When you want "what GitHub
 > shows on my profile", use `github.contributions.count`.
+
+> **Measured on the owner's real account (90-day window, 2026-09-10 to
+> 2026-12-09), the three numbers were:**
+>
+> | Number | Value | What it is |
+> |---|---|---|
+> | `github.commits.count` | **48** | commit objects we fetched and stored (9 merges; 11 in private repos) |
+> | `github.contributions.commit_total` | **35** | GitHub's own count of *commit contributions* in the window |
+> | `github.contributions.count` (calendar) | **82** | GitHub's calendar total, including issues, PRs, reviews and private work |
+> | `github.contributions.restricted_total` | **44** | private activity GitHub refuses to itemise |
+>
+> We stored **more** commits (48) than GitHub attributes as commit
+> contributions (35), because the token can read 14 private repositories
+> directly while GitHub's calendar folds that work into the opaque
+> `restricted_total`. Equally, GitHub reported `pull_request_total: 0` for the
+> window while we stored **5** pull requests - all of them in private
+> repositories. None of these numbers is wrong; they answer different
+> questions, which is exactly why they are stored separately and never summed
+> together.
 
 ### `github.commits.net_lines`
 `SUM(additions) - SUM(deletions)`. Reported alongside `added` and `deleted`

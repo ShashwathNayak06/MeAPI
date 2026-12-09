@@ -1,0 +1,27 @@
+{
+  "viewer": {
+    "login": "octo-dev",
+    "name": "Octo Dev",
+    "bio": "builds things",
+    "company": null,
+    "location": "Bengaluru",
+    "websiteUrl": "https://example.dev",
+    "avatarUrl": "https://avatars.githubusercontent.com/u/1?v=4",
+    "createdAt": "2019-04-02T10:00:00Z",
+    "followers": {
+      "totalCount": 42
+    },
+    "following": {
+      "totalCount": 17
+    },
+    "repositories": {
+      "totalCount": 23
+    }
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "remaining": 4987,
+    "resetAt": "2026-12-08T15:00:00Z"
+  }
+}

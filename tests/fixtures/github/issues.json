@@ -1,0 +1,35 @@
+{
+  "search": {
+    "issueCount": 1,
+    "pageInfo": {
+      "hasNextPage": false,
+      "endCursor": null
+    },
+    "nodes": [
+      {
+        "__typename": "Issue",
+        "id": "I_pub1",
+        "number": 11,
+        "title": "Document metric definitions",
+        "state": "CLOSED",
+        "createdAt": "2026-12-05T08:00:00Z",
+        "closedAt": "2026-12-06T08:00:00Z",
+        "url": "https://github.com/octo-dev/meapi/issues/11",
+        "comments": {
+          "totalCount": 1
+        },
+        "repository": {
+          "nameWithOwner": "octo-dev/meapi",
+          "isPrivate": false
+        }
+      },
+      {}
+    ]
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "remaining": 4987,
+    "resetAt": "2026-12-08T15:00:00Z"
+  }
+}

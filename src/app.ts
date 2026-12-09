@@ -12,9 +12,11 @@ import { authenticate } from "./http/middleware/auth.ts";
 import { createErrorHandler, notFoundHandler } from "./http/middleware/error.ts";
 import { accessLog, requestId } from "./http/middleware/observability.ts";
 import { FixedWindowRateLimiter, rateLimit } from "./http/middleware/rate-limit.ts";
+import { githubRoutes } from "./http/routes/github.ts";
 import { healthRoutes } from "./http/routes/health.ts";
 import { integrationRoutes } from "./http/routes/integrations.ts";
 import { meRoutes } from "./http/routes/me.ts";
+import { syncRoutes } from "./http/routes/sync.ts";
 import type { AppDeps, AppEnv } from "./http/types.ts";
 
 export const API_BASE_PATH = "/api/v1";
@@ -47,6 +49,8 @@ export function createApp(deps: AppDeps): CreatedApp {
   api.route("/", healthRoutes(deps, startedAt));
   api.route("/", meRoutes(deps));
   api.route("/", integrationRoutes(deps));
+  api.route("/", githubRoutes(deps));
+  api.route("/", syncRoutes(deps));
   app.route(API_BASE_PATH, api);
 
   app.openAPIRegistry.registerComponent("securitySchemes", "bearerAuth", {
@@ -73,8 +77,10 @@ export function createApp(deps: AppDeps): CreatedApp {
     },
     servers: [{ url: "/", description: "This deployment" }],
     tags: [
-      { name: "System", description: "Health, integrations and sync state" },
+      { name: "System", description: "Health and integration state" },
       { name: "Profile", description: "The owner profile" },
+      { name: "GitHub", description: "Synced GitHub data, served from PostgreSQL" },
+      { name: "Sync", description: "Trigger syncs and inspect job history and coverage" },
     ],
   });
 

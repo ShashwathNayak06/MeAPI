@@ -1,0 +1,65 @@
+{
+  "user": {
+    "contributionsCollection": {
+      "startedAt": "2026-12-05T00:00:00Z",
+      "endedAt": "2026-12-08T23:59:59Z",
+      "hasAnyContributions": true,
+      "totalCommitContributions": 9,
+      "totalIssueContributions": 1,
+      "totalPullRequestContributions": 2,
+      "totalPullRequestReviewContributions": 0,
+      "restrictedContributionsCount": 4,
+      "contributionCalendar": {
+        "totalContributions": 12,
+        "weeks": [
+          {
+            "contributionDays": [
+              {
+                "date": "2026-12-05",
+                "contributionCount": 3
+              },
+              {
+                "date": "2026-12-06",
+                "contributionCount": 0
+              },
+              {
+                "date": "2026-12-07",
+                "contributionCount": 7
+              },
+              {
+                "date": "2026-12-08",
+                "contributionCount": 2
+              }
+            ]
+          }
+        ]
+      },
+      "commitContributionsByRepository": [
+        {
+          "repository": {
+            "nameWithOwner": "octo-dev/meapi",
+            "isPrivate": false
+          },
+          "contributions": {
+            "totalCount": 8
+          }
+        },
+        {
+          "repository": {
+            "nameWithOwner": "someorg/upstream-tool",
+            "isPrivate": false
+          },
+          "contributions": {
+            "totalCount": 1
+          }
+        }
+      ]
+    }
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "remaining": 4987,
+    "resetAt": "2026-12-08T15:00:00Z"
+  }
+}

@@ -1,18 +1,18 @@
 /**
  * Process entrypoint.
  *
- * Boot order is deliberate: validate configuration, then connect, then serve.
- * A misconfigured process exits with a readable message instead of starting and
- * failing on the first request.
- *
- * The scheduler is not started here yet - it arrives with the sync engine in
- * Phase 3. SYNC_SCHEDULER_ENABLED is already validated so the switch exists
- * before the thing it switches.
+ * Boot order is deliberate: validate configuration, connect, register
+ * providers, then serve. A misconfigured process exits with a readable message
+ * instead of starting and failing on the first request.
  */
 import { createApp } from "./app.ts";
 import { EnvValidationError, getEnv } from "./config/env.ts";
 import { checkDatabaseHealth, disconnectPrisma, getPrisma } from "./db/client.ts";
 import { createLogger } from "./lib/logger.ts";
+import type { LocalDate } from "./lib/time.ts";
+import { registerProviders } from "./providers/bootstrap.ts";
+import { SyncEngine } from "./sync/engine.ts";
+import { SyncRunner } from "./sync/runner.ts";
 
 async function main(): Promise<void> {
   let env;
@@ -30,10 +30,9 @@ async function main(): Promise<void> {
   const logger = createLogger({ level: env.LOG_LEVEL });
   const prisma = getPrisma(env.DATABASE_URL);
 
-  // Probe once at boot so a bad connection is reported immediately and
-  // explicitly, rather than surfacing as a confusing 500 later. This is a
-  // warning, not a fatal error: the API should still start and serve /health
-  // so an operator can see what is wrong.
+  // Probe once at boot so a bad connection is reported immediately. This is a
+  // warning, not fatal: the API should still start and serve /health so an
+  // operator can see what is wrong.
   const health = await checkDatabaseHealth(prisma);
   if (health.ok) {
     logger.info("database connected", { latencyMs: health.latencyMs });
@@ -41,12 +40,32 @@ async function main(): Promise<void> {
     logger.error("database unreachable at boot", { error: health.error });
   }
 
-  const { app } = createApp({ env, prisma, logger });
+  registerProviders({ env, prisma, logger });
 
-  const server = Bun.serve({
-    port: env.PORT,
-    fetch: app.fetch,
+  const engine = new SyncEngine({
+    prisma,
+    logger,
+    timeZone: env.APP_TIMEZONE,
+    backoff: {
+      baseSeconds: env.SYNC_BACKOFF_BASE_SECONDS,
+      maxSeconds: env.SYNC_BACKOFF_MAX_SECONDS,
+    },
+    maxAttempts: env.SYNC_MAX_ATTEMPTS,
+    backfillStartDate: env.SYNC_BACKFILL_START_DATE as LocalDate | undefined,
+    env: env as unknown as Record<string, string | undefined>,
   });
+
+  const syncRunner = new SyncRunner({
+    prisma,
+    engine,
+    logger,
+    schedulerEnabled: env.SYNC_SCHEDULER_ENABLED,
+  });
+
+  const { app } = createApp({ env, prisma, logger, syncRunner });
+
+  const server = Bun.serve({ port: env.PORT, fetch: app.fetch });
+  syncRunner.start();
 
   logger.info("listening", {
     url: `http://localhost:${server.port}`,
@@ -56,10 +75,20 @@ async function main(): Promise<void> {
     schedulerEnabled: env.SYNC_SCHEDULER_ENABLED,
   });
 
+  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
+    // A second Ctrl-C must not interleave two shutdowns.
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info("shutting down", { signal });
+
+    // Stop accepting requests first, then let in-flight syncs stop at their
+    // next safe point. Aborting mid-sync is safe because each batch commits
+    // its rows and its cursor together.
     await server.stop(true);
+    await syncRunner.shutdown();
     await disconnectPrisma();
+    logger.info("shutdown complete");
     process.exit(0);
   };
 

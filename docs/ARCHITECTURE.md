@@ -575,3 +575,110 @@ absent from the output.
   lifecycle.** The first is derived and is wiped and rebuilt by the projection
   job; the second is captured and irreplaceable. The rebuild job must never
   truncate `metric_snapshots`.
+
+---
+
+## 11. Phase 3: GitHub integration and the sync engine
+
+### Newly verified external API facts
+
+| # | Finding | Consequence |
+|---|---------|-------------|
+| F15 | `contributionCalendar.weeks[].contributionDays[]` carries **only** `contributionCount` per day. The `total*Contributions` fields (commits, issues, PRs, reviews, restricted) are for the **whole queried window**, not per day. | The per-type columns on `github_contribution_days` are NULLABLE and stay NULL. Spreading a window total across its days would invent a distribution. Window totals are stored as `metric_snapshots` at YEAR granularity instead. |
+| F16 | REST `GET /repos/{owner}/{repo}/commits` lists **only the default branch** unless `sha` is passed. Verified in the official docs. | Commit coverage is default-branch-only by default, and `provider_coverage.history_limit_reason` says so. The `(repository_id, sha)` unique constraint means walking extra branches later is safe - a commit reachable from two branches deduplicates itself. |
+| F17 | GitHub's search API caps results at **1,000 per query**. | Pull requests and issues are fetched in yearly slices by `created:`, and a slice that reports `issueCount >= 1000` logs a warning so the truncation is visible rather than silent. |
+| F18 | GraphQL answers with **HTTP 200 even for errors**, carrying an `errors` array. | The client inspects `errors` explicitly. A transport-only check would record failures as success. `RATE_LIMITED` retries; `FORBIDDEN`/`NOT_FOUND` do not; anything unrecognised is `SCHEMA_DRIFT` and is terminal, because a query that no longer matches the schema cannot be fixed by retrying. |
+| F19 | Fine-grained PAT permissions, verified against GitHub's permissions reference: **Metadata: read** (`/user/repos`, languages), **Contents: read** (commits), **Pull requests: read**, **Issues: read**. | `.env.example` documents exactly this set. No write permission is ever needed. |
+| F20 | Confirmed live on the owner's account: the token can see **14 private repositories**, yet `commitContributionsByRepository` returned only public ones, while `restrictedContributionsCount` was **44**. | The "restricted" aggregate is governed by the account's *profile privacy setting*, not by token scope. So GitHub's own calendar reports private work only as an opaque number, while our direct per-repository commit walk can itemise it. These two views legitimately disagree, and both are stored. |
+
+### Three different numbers, never conflated
+
+This is an explicit Phase 3 requirement, and the three are kept structurally apart:
+
+1. **`github_commits` rows** - commit objects we fetched and can list, attributed to
+   this user by GitHub via `?author=<login>`.
+2. **Contribution calendar** - GitHub's own per-day count, including issues, PRs,
+   reviews and private activity it will not itemise.
+3. **Push events** - **not collected.** GitHub's Events API retains roughly 90
+   days and 300 events and is documented as unsuitable for data integrity.
+   Storing it would create a metric that can never be backfilled or trusted, so
+   the honest choice is to omit it and say so rather than to half-collect it.
+
+`activity_events` is projected **only** from commits, PRs and issues - never from
+the calendar, which would double-count the same work.
+
+### Commit attribution, stated
+
+A commit is "mine" when GitHub resolves its author to my account; we rely on
+GitHub's own resolution by passing `?author=<login>`. The consequences are
+documented rather than hidden:
+
+- `author` is not `committer`. A rebased or merged-by-someone-else commit keeps
+  my author identity and another committer. We attribute by author.
+- Commits authored with an email not linked to my account are invisible to this
+  filter. They exist, but GitHub does not attribute them to me and neither do
+  we - inventing attribution would be worse than under-reporting.
+- A commit's activity date is its **author date** (falling back to the committer
+  date). A rebase rewrites the committer date but preserves the author date, so
+  the author date is the stabler answer to "when did I do this". That date is
+  then bucketed into an **IST** local day, which can differ from the day
+  GitHub's own calendar assigns it.
+
+### New decisions
+
+**D20 - per-capability cursors.** Phase 2 had one `cursor` on `integrations`,
+which cannot work once a provider syncs several capabilities at different rates:
+commits advance on every push, the contribution calendar once a day. The
+watermark moved to `provider_coverage`, which is already unique on
+`(provider, capability)`, as `cursor` + `cursor_updated_at`. The provider
+contract split correspondingly: `DataProvider` now exposes `syncs: CapabilitySync[]`
+rather than carrying fetch/normalize/persist itself.
+
+**D21 - rows, activity projection and cursor commit in ONE transaction.** This is
+the property the whole engine exists to protect. Per batch, the adapter's rows,
+the domain-neutral `activity_events` projection, and the cursor/coverage update
+are written in a single transaction. So either a batch landed and the cursor
+moved, or neither did. There is no interleaving in which a crash loses history:
+re-running re-reads from the last committed batch, doing idempotent work rather
+than skipping data. The integration test "a failing capability does not advance
+its cursor" pins this down.
+
+**D22 - a credential failure fails the whole provider.** A 401/403 is global to a
+provider, not local to a capability. Without this rule a bad token reports
+`PARTIAL_SUCCESS`, because capabilities with nothing to do (no repositories
+synced yet, so no commits to list) succeed vacuously - and an operator reads
+`PARTIAL_SUCCESS` as "mostly fine". Found by a test that expected `FAILED`.
+
+**D23 - stored data outlives the provider.** Completeness is resolved from
+*coverage* (what we hold), not from whether credentials are currently present.
+When a token is revoked or GitHub is down, previously synced rows are still
+valid facts and are still served; the configuration problem surfaces as
+`freshness.status = DEGRADED`. Treating "not configured" as "no data" would
+discard real history, which is the mirror image of inventing zeros. Also found
+by a test.
+
+### Overlap prevention, two layers
+
+- A Postgres **session advisory lock** (`pg_try_advisory_xact_lock`) is the real
+  mutex. It is an *xact* lock, so commit, rollback or process death releases it -
+  a SIGKILL cannot leave a permanent lock behind.
+- The partial unique index on `sync_jobs (provider) WHERE status = 'RUNNING'` is
+  the durable, queryable record for `GET /sync/status`.
+
+Because we hold the lock, any `RUNNING` row we find must belong to a dead
+process, so the engine reconciles it to `FAILED` with `errorKind = ABANDONED`.
+Without that, one crash would block every future run for that provider via the
+index.
+
+### Known limitations, recorded rather than hidden
+
+- **Default branch only** for commits (F16).
+- **Search truncation** at 1,000 results per yearly slice (F17).
+- **No per-day contribution type breakdown** (F15).
+- **Push events not collected** by choice.
+- **Private contributions** appear as an opaque `restrictedContributionsCount`
+  in GitHub's calendar even when the token can read the repositories (F20).
+- **Commits not attributed to the account** by GitHub are not collected.
+- **`sync_logs` are buffered and flushed at the end of a capability**, so a long
+  backfill shows no log rows mid-run. Live progress is visible in the console
+  log and in the row counts, not in `sync_logs`.

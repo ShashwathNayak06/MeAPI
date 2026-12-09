@@ -59,6 +59,12 @@ export interface RawBatch<TRaw> {
   readonly fetchedAt: Date;
   /** Set when the provider served this capability only partially. */
   readonly degraded?: { readonly reason: string };
+  /**
+   * Batch-scoped context the adapter's own normalize() needs but which is not
+   * part of the payload - e.g. which repository a page of commits came from.
+   * Opaque to the engine.
+   */
+  readonly meta?: Record<string, unknown>;
 }
 
 /**
@@ -100,13 +106,26 @@ export interface PersistStats {
   readonly skipped: number;
 }
 
-export interface DataProvider<TRaw = unknown> {
-  readonly key: ProviderKey;
-  readonly displayName: string;
-  readonly capabilities: readonly Capability[];
+/**
+ * One syncable capability of one provider.
+ *
+ * Phase 2 put fetch/normalize/persist/nextCursor directly on DataProvider with
+ * a single cursor. That cannot express per-capability cursors (Phase 3
+ * requirement): a provider's capabilities advance at different rates - commits
+ * move on every push, the contribution calendar once a day - so each needs its
+ * own watermark and its own coverage row. Hence this split (decision D20).
+ *
+ * The engine drives each capability independently, so one failing capability
+ * does not abort its siblings.
+ */
+export interface CapabilitySync<TRaw = unknown> {
+  readonly capability: Capability;
 
-  /** Checked at boot. Must never throw and never echo a credential. */
-  checkConfig(env: Record<string, string | undefined>): ConfigStatus;
+  /**
+   * Human-readable note on why history cannot reach further back, stored on
+   * the coverage row. Null when the capability has no inherent limit.
+   */
+  readonly historyLimitReason?: string | null;
 
   /** The ONLY impure step: paginates and throttles. Mocked in tests. */
   fetch(ctx: SyncContext): AsyncIterable<RawBatch<TRaw>>;
@@ -114,9 +133,49 @@ export interface DataProvider<TRaw = unknown> {
   /** PURE. Recorded payload in, domain records out. Unit-tested from fixtures. */
   normalize(batch: RawBatch<TRaw>, ctx: SyncContext): NormalizedBatch;
 
-  /** Idempotent upserts on natural keys. */
-  persist(batch: NormalizedBatch, tx: unknown): Promise<PersistStats>;
+  /**
+   * Idempotent upserts on natural keys. Receives a Prisma transaction client.
+   * Must be safe to run twice with identical input.
+   */
+  persist(batch: NormalizedBatch, tx: PersistenceClient): Promise<PersistStats>;
 
-  /** Watermark for the next incremental run. */
+  /**
+   * Watermark for the next incremental run, or null to leave it unchanged.
+   * Called only AFTER persist() has committed - a cursor that advances past
+   * data that was never written is how a sync silently loses history.
+   */
   nextCursor(batch: NormalizedBatch, previous: string | null): string | null;
+}
+
+/**
+ * The persistence surface handed to persist(). Deliberately `unknown`-shaped
+ * at this layer: the core contract must not depend on the Prisma client type,
+ * or every future provider inherits that coupling. Adapters cast to the
+ * concrete client they need.
+ */
+export type PersistenceClient = unknown;
+
+export interface DataProvider {
+  readonly key: ProviderKey;
+  readonly displayName: string;
+
+  /** Checked at boot. Must never throw and never echo a credential. */
+  checkConfig(env: Record<string, string | undefined>): ConfigStatus;
+
+  /** Declared in intended execution order; dependencies first. */
+  readonly syncs: readonly AnyCapabilitySync[];
+}
+
+/**
+ * Type-erased capability for the registry and the engine, which never need the
+ * raw payload type. `unknown` is the correct erasure: RawBatch is covariant in
+ * its payload for `fetch`'s return position, and `normalize`'s parameter is
+ * declared with method syntax, which TypeScript checks bivariantly - so a
+ * concrete CapabilitySync<GithubRepository> is assignable here.
+ */
+export type AnyCapabilitySync = CapabilitySync<unknown>;
+
+/** Capability names a provider declares, derived from its syncs. */
+export function providerCapabilities(provider: DataProvider): readonly Capability[] {
+  return provider.syncs.map((sync) => sync.capability);
 }

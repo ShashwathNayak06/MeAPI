@@ -5,9 +5,10 @@ external developer platforms, normalises the data, stores it in PostgreSQL, and
 serves it over a versioned REST API — so the API keeps answering even when every
 upstream provider is down.
 
-Phase 2 of 6 is complete: application skeleton, database, authentication, health
-and documentation. **No provider integrations exist yet** (Phase 3 onwards), and
-the API reports that honestly rather than returning zeros.
+Phase 3 of 6 is complete: the **GitHub integration** and a reusable
+**synchronisation engine** on top of the Phase 2 skeleton. Three further
+providers (Codeforces, WakaTime, LeetCode) plug into the same engine in Phase 4
+without changing it.
 
 Two contracts hold everywhere:
 
@@ -95,6 +96,8 @@ DATABASE_URL=postgresql://user:pass@localhost:5434/meapi?schema=public
 | `bun run db:seed` | Idempotent profile + integration seed |
 | `bun run db:verify` | **Verifies the live schema**, structurally and behaviourally |
 | `bun run key:create` | Mint a personal API key |
+| `bun run sync:now -- --mode full` | Run a synchronisation and wait for it |
+| `bun run sync:now -- --mode incremental` | Incremental sync from the stored cursors |
 
 ### Why `db:verify` exists
 
@@ -283,6 +286,69 @@ and under-scoped access, missing environment variables, database connectivity
 failure, and that private repository names and commit messages cannot reach a
 public serialiser.
 
+## GitHub synchronisation
+
+```bash
+# one-off, blocking (good from a terminal)
+bun run sync:now -- --provider github --mode full
+bun run sync:now -- --provider github --capabilities repositories,commits
+
+# via the API: returns a job id immediately, does NOT wait
+curl -X POST -H "Authorization: Bearer $MEAPI_KEY"      -H 'Content-Type: application/json' -d '{"mode":"INCREMENTAL"}'      http://localhost:3000/api/v1/sync/github
+curl -H "Authorization: Bearer $MEAPI_KEY"      http://localhost:3000/api/v1/sync/jobs/<jobId>
+```
+
+Six capabilities, each with its **own cursor and coverage**, run in dependency
+order: `profile`, `repositories`, `contributions`, `commits`, `pull_requests`,
+`issues`. A failure in one leaves the others intact and the job ends
+`PARTIAL_SUCCESS` naming exactly what degraded.
+
+`SYNC_BACKFILL_START_DATE` bounds how far back a full backfill reaches. Leave it
+empty for everything GitHub will give.
+
+### The scopes
+
+| Scope | Grants |
+|---|---|
+| `read:github` | Public repository data, commits, contributions, languages |
+| `read:github:private` | **Also** private repositories, their commits and PRs |
+| `read:system` | `/sync/status`, `/sync/jobs`, `/integrations` |
+| `write:sync` | `POST /sync`, `POST /sync/{provider}` |
+
+Private repositories **are** synced and stored, but a key without
+`read:github:private` cannot obtain their names, URLs, descriptions, commit
+messages or PR titles through any endpoint. The filter is the indexed
+`is_private` column applied in the query, plus an explicit field allowlist - not
+a post-hoc scrub.
+
+### Three different numbers
+
+GitHub exposes three things that are routinely confused, and MeAPI keeps them
+apart. Measured on a real account over a 90-day window:
+
+| | Value | Meaning |
+|---|---|---|
+| Commits stored | **48** | commit objects fetched and stored |
+| GitHub commit contributions | **35** | GitHub's own commit-contribution count |
+| Calendar total | **82** | includes issues, PRs, reviews and private work |
+| Restricted (private) | **44** | private activity GitHub will not itemise |
+
+Push events are a fourth number and are **not collected**: the Events API keeps
+only ~90 days and is documented as unsuitable for data integrity, so it could
+never be backfilled or reconciled. See `docs/METRICS.md`.
+
+### Known GitHub limitations
+
+- Commits come from the **default branch** only, unless configured otherwise.
+- GitHub **search caps at 1,000 results**, so PRs and issues are fetched in
+  yearly slices; a saturated slice is logged.
+- The contribution calendar has **no per-day type breakdown**, so those columns
+  are `null` rather than `0`.
+- Commits GitHub does not attribute to your account (authored with an unlinked
+  email) are not collected.
+- Empty repositories return **409** and are skipped; deleted or transferred ones
+  return **404** and are skipped. Both are logged.
+
 ## Troubleshooting
 
 **`port is already allocated` on `db:up`** — something else holds 5433. Set
@@ -315,8 +381,8 @@ exact versions; keep them that way.
 |---|---|---|
 | 1 | Architecture, schema, metric definitions | done |
 | 2 | App skeleton, DB, auth, health, docs | **done** |
-| 3 | GitHub integration + sync engine | next |
-| 4 | Codeforces, WakaTime, LeetCode adapters | |
+| 3 | GitHub integration + sync engine | **done** |
+| 4 | Codeforces, WakaTime, LeetCode adapters | next |
 | 5 | Unified activity projections + analytics | |
 | 6 | Docker image, CI, security review, deployment docs | |
 

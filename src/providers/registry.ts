@@ -10,7 +10,13 @@
  * real means /integrations already reports honestly - "nothing configured" -
  * rather than being stubbed with fictional providers.
  */
-import type { Capability, DataProvider, ProviderKey } from "./types.ts";
+import {
+  providerCapabilities,
+  type AnyCapabilitySync,
+  type Capability,
+  type DataProvider,
+  type ProviderKey,
+} from "./types.ts";
 
 const registry = new Map<ProviderKey, DataProvider>();
 
@@ -39,7 +45,16 @@ export function listProviderKeys(): readonly ProviderKey[] {
  * about what this deployment can actually do.
  */
 export function capabilitiesFor(key: ProviderKey): readonly Capability[] {
-  return registry.get(key)?.capabilities ?? [];
+  const provider = registry.get(key);
+  return provider === undefined ? [] : providerCapabilities(provider);
+}
+
+/** One capability of one provider, for targeted or resumed syncs. */
+export function capabilitySyncFor(
+  key: ProviderKey,
+  capability: Capability,
+): AnyCapabilitySync | null {
+  return registry.get(key)?.syncs.find((sync) => sync.capability === capability) ?? null;
 }
 
 /** Test-only: the registry is module state. */

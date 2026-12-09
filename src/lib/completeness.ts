@@ -136,30 +136,42 @@ export function resolveCompleteness(input: CompletenessInput): CompletenessResul
     providerDegraded,
   } as const;
 
-  if (integration === null || !integration.configured) {
-    return {
-      ...base,
-      status: "NOT_CONFIGURED",
-      reason: "This provider has no credentials or handle configured.",
-    };
-  }
+  // Whether we HOLD data is a separate question from whether we could sync
+  // more of it right now. This matters: when a token is revoked or GitHub is
+  // down, previously synced rows are still valid and must still be served.
+  // Treating "not configured" as "no data" would throw away real history.
+  const hasCoverage =
+    coverage !== null &&
+    coverage.earliestSyncedDate !== null &&
+    coverage.latestSyncedDate !== null;
 
-  if (integration.lastSuccessfulSyncAt === null || coverage === null) {
-    return {
-      ...base,
-      status: providerDegraded ? "PROVIDER_UNAVAILABLE" : "NEVER_SYNCED",
-      reason: providerDegraded
-        ? "This provider has never completed a sync and is currently failing."
-        : "This provider has not synced yet, so no history is available.",
-    };
-  }
-
-  if (coverage.earliestSyncedDate === null || coverage.latestSyncedDate === null) {
+  if (!hasCoverage) {
+    if (integration === null || !integration.configured) {
+      return {
+        ...base,
+        status: "NOT_CONFIGURED",
+        reason: "This provider has no credentials or handle configured.",
+      };
+    }
+    if (integration.lastSuccessfulSyncAt === null || coverage === null) {
+      return {
+        ...base,
+        status: providerDegraded ? "PROVIDER_UNAVAILABLE" : "NEVER_SYNCED",
+        reason: providerDegraded
+          ? "This provider has never completed a sync and is currently failing."
+          : "This provider has not synced yet, so no history is available.",
+      };
+    }
     return {
       ...base,
       status: "NEVER_SYNCED",
       reason: "No synced date range has been recorded for this capability yet.",
     };
+  }
+
+  // Non-null from here on: hasCoverage proved both ends are present.
+  if (coverage === null || coverage.earliestSyncedDate === null || coverage.latestSyncedDate === null) {
+    return { ...base, status: "NEVER_SYNCED", reason: "No synced range recorded." };
   }
 
   const covered: LocalDateRange = {

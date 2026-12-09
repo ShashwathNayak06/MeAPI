@@ -390,14 +390,27 @@ model GithubCommit {
 /// github_commits (decision D5).
 model GithubContributionDay {
   date               DateTime @id @db.Date
+  /// The ONLY per-day number GitHub publishes. Authoritative for
+  /// "contributions", and not comparable to a commit count (D5).
   totalContributions Int      @map("total_contributions")
 
-  commitContributions            Int @default(0) @map("commit_contributions")
-  issueContributions             Int @default(0) @map("issue_contributions")
-  pullRequestContributions       Int @default(0) @map("pull_request_contributions")
-  pullRequestReviewContributions Int @default(0) @map("pull_request_review_contributions")
-  /// Contributions in private repos the token cannot read in detail.
-  restrictedContributions        Int @default(0) @map("restricted_contributions")
+  /// VERIFIED LIMITATION (F15): GitHub's contributionCalendar exposes a single
+  /// `contributionCount` per day. The per-type totals
+  /// (totalCommitContributions, totalIssueContributions, ...) are reported for
+  /// the whole queried WINDOW, not per day, so they cannot be attributed to a
+  /// date without inventing a distribution.
+  ///
+  /// These columns are therefore NULLABLE and stay NULL: null means "GitHub
+  /// does not break this down per day", which is not the same as zero
+  /// (requirement 3/4). Window-level totals are stored in metric_snapshots at
+  /// YEAR granularity instead, and per-day commit/PR/issue counts derived from
+  /// our own synced rows live in daily_metrics under their own metric keys.
+  commitContributions            Int? @map("commit_contributions")
+  issueContributions             Int? @map("issue_contributions")
+  pullRequestContributions       Int? @map("pull_request_contributions")
+  pullRequestReviewContributions Int? @map("pull_request_review_contributions")
+  /// Private-repo contributions the token cannot itemize. Also window-level.
+  restrictedContributions        Int? @map("restricted_contributions")
 
   /// Which 1-year query window produced this row (the API caps ranges at 1y).
   sourceWindowStart DateTime @map("source_window_start") @db.Date
@@ -748,6 +761,18 @@ model ProviderCoverage {
   /// Oldest and newest LOCAL dates confirmed synced for this capability.
   earliestSyncedDate DateTime? @map("earliest_synced_date") @db.Date
   latestSyncedDate   DateTime? @map("latest_synced_date") @db.Date
+
+  /// PER-CAPABILITY sync cursor. Phase 2 had a single cursor on `integrations`,
+  /// which cannot work once one provider syncs several capabilities at
+  /// different rates: commits advance per push, the contribution calendar per
+  /// day. This row is already unique on (provider, capability), so the
+  /// watermark belongs here (decision D20).
+  ///
+  /// Opaque to the engine - only the owning adapter interprets it. It is
+  /// advanced ONLY after a batch is durably committed, so a failed sync can
+  /// never skip data.
+  cursor          String?   @map("cursor") @db.Text
+  cursorUpdatedAt DateTime? @map("cursor_updated_at") @db.Timestamptz(3)
 
   /// True once a historical backfill has run to the provider's own limit.
   backfillCompleted Boolean @default(false) @map("backfill_completed")

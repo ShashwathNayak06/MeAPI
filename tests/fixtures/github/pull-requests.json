@@ -1,0 +1,63 @@
+{
+  "search": {
+    "issueCount": 2,
+    "pageInfo": {
+      "hasNextPage": false,
+      "endCursor": null
+    },
+    "nodes": [
+      {
+        "__typename": "PullRequest",
+        "id": "PR_pub1",
+        "number": 7,
+        "title": "Add sync engine",
+        "state": "MERGED",
+        "isDraft": false,
+        "merged": true,
+        "additions": 400,
+        "deletions": 20,
+        "changedFiles": 12,
+        "createdAt": "2026-12-07T10:00:00Z",
+        "closedAt": "2026-12-07T12:00:00Z",
+        "mergedAt": "2026-12-07T12:00:00Z",
+        "url": "https://github.com/octo-dev/meapi/pull/7",
+        "comments": {
+          "totalCount": 3
+        },
+        "repository": {
+          "nameWithOwner": "octo-dev/meapi",
+          "isPrivate": false
+        }
+      },
+      {
+        "__typename": "PullRequest",
+        "id": "PR_priv1",
+        "number": 2,
+        "title": "Rotate Acme production credentials",
+        "state": "OPEN",
+        "isDraft": false,
+        "merged": false,
+        "additions": 10,
+        "deletions": 1,
+        "changedFiles": 2,
+        "createdAt": "2026-12-08T19:00:00Z",
+        "closedAt": null,
+        "mergedAt": null,
+        "url": "https://github.com/octo-dev/acme-internal-billing/pull/2",
+        "comments": {
+          "totalCount": 0
+        },
+        "repository": {
+          "nameWithOwner": "octo-dev/acme-internal-billing",
+          "isPrivate": true
+        }
+      }
+    ]
+  },
+  "rateLimit": {
+    "limit": 5000,
+    "cost": 1,
+    "remaining": 4987,
+    "resetAt": "2026-12-08T15:00:00Z"
+  }
+}
