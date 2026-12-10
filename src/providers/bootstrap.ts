@@ -10,6 +10,8 @@ import type { PrismaClient } from "../db/client.ts";
 import type { Logger } from "../lib/logger.ts";
 import type { LocalDate } from "../lib/time.ts";
 import { GitHubClient } from "./github/client.ts";
+import { CodeforcesClient } from "./codeforces/client.ts";
+import { checkCodeforcesConfig, createCodeforcesProvider } from "./codeforces/provider.ts";
 import { checkGitHubConfig, createGitHubProvider } from "./github/provider.ts";
 import { recordLimitation } from "../sync/coverage.ts";
 import { clearRegistryForTesting, registerProvider } from "./registry.ts";
@@ -24,6 +26,18 @@ export interface BootstrapOptions {
 }
 
 export function registerProviders(options: BootstrapOptions): void {
+  registerGitHub(options);
+  registerCodeforces(options);
+}
+
+/**
+ * Each provider registers independently.
+ *
+ * Previously an unconfigured GitHub returned early and silently prevented every
+ * other provider from registering - exactly the cross-provider coupling the
+ * architecture is meant to forbid.
+ */
+function registerGitHub(options: BootstrapOptions): void {
   const { env, prisma, logger } = options;
 
   const githubConfig = checkGitHubConfig(env as unknown as Record<string, string | undefined>);
@@ -100,6 +114,39 @@ export function registerProviders(options: BootstrapOptions): void {
   );
 
   logger.info("github provider registered", { login: env.GITHUB_USERNAME });
+}
+
+function registerCodeforces(options: BootstrapOptions): void {
+  const { env, prisma, logger } = options;
+
+  const config = checkCodeforcesConfig(env as unknown as Record<string, string | undefined>);
+  if (!config.configured) {
+    logger.info("codeforces provider not registered", { missing: config.missing });
+    return;
+  }
+
+  // No credential: the Codeforces API is public, so the handle is the whole
+  // configuration and there is nothing to redact.
+  const client = new CodeforcesClient({
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  });
+
+  registerProvider(
+    createCodeforcesProvider({
+      handle: env.CODEFORCES_HANDLE as string,
+      client,
+      timeZone: env.APP_TIMEZONE,
+      onLimitation: async (capability, limitation) => {
+        await recordLimitation(prisma, "CODEFORCES", capability, limitation).catch(
+          (error: unknown) => {
+            logger.debug("could not record coverage limitation", { capability, error });
+          },
+        );
+      },
+    }),
+  );
+
+  logger.info("codeforces provider registered", { handle: env.CODEFORCES_HANDLE });
 }
 
 /** Test helper: clears the module-level registry between suites. */
