@@ -738,3 +738,107 @@ The same rule applies to an unrated *user*: no `rating` field means null.
 **D26 - `problem_metadata` never overwrites a known rating with null.** The
 enrichment pass only writes a rating it actually has, so a problem rated by
 `user.status` is not blanked by a problemset entry that happens to lack one.
+
+---
+
+## 13. Phase 4: LeetCode
+
+### Newly verified external API facts
+
+Verified against `https://leetcode.com/graphql` on 2026-12-10, using the
+owner's public profile and **no session cookie** (`LEETCODE_SESSION` is
+accepted by the config schema and redacted from logs, but no code path reads
+it).
+
+| # | Finding | Consequence |
+|---|---------|-------------|
+| F25 | `recentAcSubmissionList` is **hard-capped at 20 entries** regardless of the `limit` argument, exposes **only accepted** submissions, and offers no cursor, offset or date filter. | It is an observation WINDOW, not a history. The capability declares `coversRequestedWindow: false`, carries a permanent `RECENT_ONLY_NO_BACKFILL` limitation, and the API labels the resulting rows `locallyObserved` - never as a solved count. |
+| F26 | `submitStatsGlobal.acSubmissionNum[].count` is unique PROBLEMS while `.submissions` is accepted SUBMISSIONS, and the acceptance-rate denominator lives in a **separate block**, `submitStats.totalSubmissionNum`. Live: 229 problems, 409 accepted submissions, 631 total submissions. | Three distinct numbers that are easy to conflate. `lifetimeAcceptanceRate()` returns null without the `totalSubmissionNum` denominator rather than dividing accepted by accepted, which is always 1. |
+| F27 | `userContestRanking` is **null** for an account that never entered a contest, and `userContestRankingHistory` lists contests with `attended: false` that the user did not enter. | Rating and ranking stay null for a non-participant (never 0), and only `attended` entries become participation rows. The owner's "Weekly Contest 498" with 0/4 solved IS a participation - attended but unsuccessful is not the same as absent. |
+| F28 | Contest ratings are **floats** (1448.625, 1486.357), unlike Codeforces' integers. | `contest_participations.newRating` is an Int shared with Codeforces, so the exact value is preserved in `providerMetadata.ratingExact` and served from there. Rounding a rating *progression* loses real movement, and a final history point of 1435 would not even agree with a current rating of 1435.121. |
+| F29 | The GraphQL endpoint **rejects a request with no `Referer` header**, and answers errors with **HTTP 200** plus an `errors` array. The schema is undocumented and unversioned. | The site's own `Referer` is sent - not a credential, and not a bypass of anything. The envelope is always inspected, and every payload is parsed by a Zod contract schema so a changed field surfaces as `SCHEMA_DRIFT` (terminal, not retried) rather than a silently wrong number. |
+
+### Live synchronisation result
+
+Full backfill of `ShashwathNayak06`, **27.3 seconds** (19 of those spent on
+one-problem-at-a-time metadata enrichment; LeetCode has no bulk problem
+endpoint). Every lifetime figure matches the live profile exactly:
+
+| | Stored | Live API |
+|---|---|---|
+| **Unique problems solved (lifetime)** | **229** | **229** |
+| Easy / Medium / Hard | 112 / 106 / 11 | 112 / 106 / 11 |
+| Accepted submissions (lifetime) | 409 | 409 |
+| Total submissions (lifetime) | 631 | 631 |
+| Problems attempted (lifetime) | 251 | 251 |
+| Acceptance rate | 0.6482 | 409/631 |
+| Global ranking | 756,919 | 756,919 |
+| Contest rating | 1435.121 | 1435.121 |
+| Contests attended | 5 | 5 |
+| Topic tags | 34 | 34 |
+| *Locally observed* submissions | *20* | *window cap* |
+
+The last row is the one that must never be read as the first: **20 observed
+submissions against 229 lifetime solved**, a factor of eleven. `/leetcode/stats`
+returns them in separately named blocks, each stating its source, and the
+observed block carries a caveat in the payload itself.
+
+A second run took **5.0 seconds**, created nothing, skipped all 20 submissions
+and made zero metadata requests; a third left every row count byte-identical.
+GitHub (55 repositories, 49 commits) and Codeforces (212 submissions, 118 solved)
+were unchanged throughout.
+
+### LeetCode-specific decisions
+
+**D27 - lifetime statistics and locally observed submissions are different
+columns, different names, and different endpoints blocks.** Lifetime figures
+are provider-reported and stored as dated `metric_snapshots` (LeetCode has no
+history endpoint, so a trend can only accrue forward from the first sync).
+Observed submissions are rows in `problem_submissions`. The lifetime count is
+never derived from the rows, and the row count is never presented as lifetime.
+
+**D28 - problem identity is `(provider, titleSlug)`.** A LeetCode "Two Sum" and
+any same-named problem on another judge are distinct rows by construction.
+Titles are never used to merge across providers - only the provider-scoped
+external id is.
+
+**D29 - a saturated observation window gaps the interval BETWEEN syncs, never
+its own dates.** Found by the live run: the first version recorded the window's
+own range (2026-10-03..2026-12-09) as a coverage gap, and because a gap
+subtracts from coverage, the API then reported the twenty days it *did* hold as
+missing. `recordObservationWindowGap()` now distinguishes three cases:
+
+- **first sync** - no prior coverage, so no interval between syncs exists. What
+  is unreachable is everything *before* the window, which is permanent and
+  unbounded, and is stated as the `RECENT_ONLY_NO_BACKFILL` limitation rather
+  than as an unresolvable dated gap;
+- **whole days missing** - a gap row for exactly `[lastObserved+1,
+  windowEarliest-1]`;
+- **date-contiguous turnover** - no calendar day is missing, but a full window
+  with nothing familiar in it means entries may have been lost *within* the
+  boundary days. Undated and unquantifiable, so it records a
+  `SEARCH_WINDOW_SATURATED` limitation, not a gap.
+
+This lives in `src/sync/coverage.ts` because it is domain-neutral: any
+"most recent N items" feed has the same failure mode.
+
+**D30 - an identity-critical capability failure fails the whole provider.**
+`CapabilitySync.identityCritical` is new core contract. LeetCode's `profile` is
+the capability that resolves `LEETCODE_USERNAME` to an account; if it fails, we
+do not know *whose* data the run collected, so other capabilities that returned
+something cannot be called a success. Same reasoning as D22 for credentials,
+one step earlier in the chain. A failure in a non-identity capability (topics,
+say) still reports PARTIAL_SUCCESS, because what it did store is genuinely the
+owner's.
+
+**D31 - the seed adopts a newly configured provider.** The re-seed rule was
+one-way: disable when credentials vanish, never enable. That silently left
+LeetCode at `enabled = false` after its username was configured, because the
+row had been created before the credential existed, so the scheduler would
+never have picked it up. `lastSuccessfulSyncAt === null` separates "not
+configured yet" from "deliberately turned off": a provider that has never
+synced successfully was never working, so a disabled row is adopted; once it
+has synced, the stored preference wins. (Residual: configuring a provider and
+disabling it *before* its first successful sync is undone by a re-seed -
+recoverable in one request, and better than a provider that silently never
+syncs.)

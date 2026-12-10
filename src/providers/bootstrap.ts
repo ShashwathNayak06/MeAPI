@@ -13,7 +13,9 @@ import { GitHubClient } from "./github/client.ts";
 import { CodeforcesClient } from "./codeforces/client.ts";
 import { checkCodeforcesConfig, createCodeforcesProvider } from "./codeforces/provider.ts";
 import { checkGitHubConfig, createGitHubProvider } from "./github/provider.ts";
-import { recordLimitation } from "../sync/coverage.ts";
+import { LeetCodeClient } from "./leetcode/client.ts";
+import { checkLeetCodeConfig, createLeetCodeProvider } from "./leetcode/provider.ts";
+import { recordLimitation, recordObservationWindowGap } from "../sync/coverage.ts";
 import { clearRegistryForTesting, registerProvider } from "./registry.ts";
 
 export interface BootstrapOptions {
@@ -28,6 +30,7 @@ export interface BootstrapOptions {
 export function registerProviders(options: BootstrapOptions): void {
   registerGitHub(options);
   registerCodeforces(options);
+  registerLeetCode(options);
 }
 
 /**
@@ -136,6 +139,10 @@ function registerCodeforces(options: BootstrapOptions): void {
       handle: env.CODEFORCES_HANDLE as string,
       client,
       timeZone: env.APP_TIMEZONE,
+      countProblemsAddedSince: (since) =>
+        prisma.problem.count({
+          where: { provider: "CODEFORCES", firstSeenAt: { gt: since } },
+        }),
       onLimitation: async (capability, limitation) => {
         await recordLimitation(prisma, "CODEFORCES", capability, limitation).catch(
           (error: unknown) => {
@@ -147,6 +154,71 @@ function registerCodeforces(options: BootstrapOptions): void {
   );
 
   logger.info("codeforces provider registered", { handle: env.CODEFORCES_HANDLE });
+}
+
+function registerLeetCode(options: BootstrapOptions): void {
+  const { env, prisma, logger } = options;
+
+  const config = checkLeetCodeConfig(env as unknown as Record<string, string | undefined>);
+  if (!config.configured) {
+    logger.info("leetcode provider not registered", { missing: config.missing });
+    return;
+  }
+
+  // No session cookie is passed, deliberately: public profile data only.
+  const client = new LeetCodeClient({
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  });
+
+  registerProvider(
+    createLeetCodeProvider({
+      username: env.LEETCODE_USERNAME as string,
+      client,
+      timeZone: env.APP_TIMEZONE,
+
+      // Gap detection: how many of these submission ids do we already hold?
+      countKnownSubmissions: (externalIds) =>
+        prisma.problemSubmission.count({
+          where: { provider: "LEETCODE", externalId: { in: [...externalIds] } },
+        }),
+
+      // Enrichment is one request per problem, so it is driven by what we
+      // hold and still do not know - bounded and self-terminating.
+      listProblemsNeedingMetadata: async () => {
+        const rows = await prisma.problem.findMany({
+          where: { provider: "LEETCODE", difficulty: "UNKNOWN" },
+          select: { externalId: true },
+          orderBy: { firstSeenAt: "desc" },
+          take: 25,
+        });
+        return rows.map((row) => row.externalId);
+      },
+
+      onWindowSaturated: async (window) => {
+        // The helper decides what was actually missed: whole days between the
+        // last observed date and this window, a within-day limitation when the
+        // two are contiguous, or nothing at all on a first sync.
+        await recordObservationWindowGap(prisma, "LEETCODE", "recent_submissions", {
+          ...window,
+          // The provider does not expose submissions older than its window;
+          // this is an absent capability, not a failure on our side.
+          reason: "NOT_SUPPORTED_BY_PROVIDER",
+        }).catch((error: unknown) => {
+          logger.debug("could not record leetcode window gap", { error });
+        });
+      },
+
+      onLimitation: async (capability, limitation) => {
+        await recordLimitation(prisma, "LEETCODE", capability, limitation).catch(
+          (error: unknown) => {
+            logger.debug("could not record coverage limitation", { capability, error });
+          },
+        );
+      },
+    }),
+  );
+
+  logger.info("leetcode provider registered", { username: env.LEETCODE_USERNAME });
 }
 
 /** Test helper: clears the module-level registry between suites. */

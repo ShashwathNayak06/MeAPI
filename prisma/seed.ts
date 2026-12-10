@@ -93,13 +93,33 @@ async function main(): Promise<void> {
   console.log(`profile: ${profile.displayName} (timezone ${profile.timezone})`);
 
   for (const seed of providerSeeds) {
+    // A provider whose credentials have just appeared needs enabling, or the
+    // scheduler never picks it up and the row sits at enabled=false for ever.
+    // But "enabled" is also an owner preference, and a re-seed must not undo a
+    // deliberate shut-off. `lastSuccessfulSyncAt` separates the two cases: a
+    // provider that has never synced successfully was never working, so a
+    // disabled row is "not configured yet" rather than "turned off". Once it
+    // has synced, the stored preference wins.
+    //
+    // (Residual case: configuring a provider and disabling it BEFORE its first
+    // successful sync is undone by a re-seed. Recoverable in one request, and
+    // the alternative - a provider silently never syncing - is worse.)
+    const existing = await prisma.integration.findUnique({
+      where: { provider: seed.provider },
+      select: { enabled: true, lastSuccessfulSyncAt: true },
+    });
+    const adoptAsNewlyConfigured =
+      seed.configured &&
+      existing !== null &&
+      !existing.enabled &&
+      existing.lastSuccessfulSyncAt === null;
+
     const integration = await prisma.integration.upsert({
       where: { provider: seed.provider },
       // Only configuration is updated. cursor and failure counts are
       // intentionally absent so a re-seed cannot clobber sync progress.
       //
-      // `enabled` is one-way here: a re-seed will DISABLE an integration whose
-      // credentials have gone away, but never re-enable one you turned off.
+      // A re-seed will DISABLE an integration whose credentials have gone away.
       // An enabled integration with no credentials is not a preference to
       // respect - it just schedules syncs that are guaranteed to fail.
       update: {
@@ -108,6 +128,7 @@ async function main(): Promise<void> {
         // /integrations report a username for a provider that cannot sync.
         externalUsername: seed.externalUsername ?? null,
         ...(seed.configured ? {} : { enabled: false }),
+        ...(adoptAsNewlyConfigured ? { enabled: true } : {}),
         displayLabel: seed.displayLabel,
         settings: seed.settings,
       },

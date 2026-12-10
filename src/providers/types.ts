@@ -141,6 +141,33 @@ export interface CapabilitySync<TRaw = unknown> {
    */
   readonly historyLimitReason?: string | null;
 
+  /**
+   * Whether completing a run means the requested window is actually covered.
+   *
+   * Default true: most capabilities ask the provider for a range and get
+   * everything in it, so a successful run genuinely covers that range.
+   *
+   * Set FALSE for a capability that can only ever see a slice of what it asks
+   * for - LeetCode's `recentAcSubmissionList` returns at most 20 accepted
+   * submissions regardless of the range requested. Claiming the window would
+   * assert history we demonstrably do not have, so coverage then widens only
+   * over dates actually observed in the data.
+   */
+  readonly coversRequestedWindow?: boolean;
+
+  /**
+   * Whether this capability establishes WHOSE data the provider is returning.
+   *
+   * Default false. Set TRUE on the capability that resolves the configured
+   * handle to an account - LeetCode's `profile`, for instance. When such a
+   * capability fails, the run is FAILED rather than PARTIAL_SUCCESS, for the
+   * same reason a credential failure is (D22): if the account cannot be
+   * resolved, other capabilities that "succeeded" either returned nothing or
+   * returned data we cannot attribute to the owner, and PARTIAL_SUCCESS reads
+   * to an operator as "mostly fine".
+   */
+  readonly identityCritical?: boolean;
+
   /** The ONLY impure step: paginates and throttles. Mocked in tests. */
   fetch(ctx: SyncContext): AsyncIterable<RawBatch<TRaw>>;
 

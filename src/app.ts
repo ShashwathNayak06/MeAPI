@@ -16,6 +16,7 @@ import { codeforcesRoutes } from "./http/routes/codeforces.ts";
 import { githubRoutes } from "./http/routes/github.ts";
 import { healthRoutes } from "./http/routes/health.ts";
 import { integrationRoutes } from "./http/routes/integrations.ts";
+import { leetcodeRoutes } from "./http/routes/leetcode.ts";
 import { meRoutes } from "./http/routes/me.ts";
 import { syncRoutes } from "./http/routes/sync.ts";
 import type { AppDeps, AppEnv } from "./http/types.ts";
@@ -52,6 +53,7 @@ export function createApp(deps: AppDeps): CreatedApp {
   api.route("/", integrationRoutes(deps));
   api.route("/", githubRoutes(deps));
   api.route("/", codeforcesRoutes(deps));
+  api.route("/", leetcodeRoutes(deps));
   api.route("/", syncRoutes(deps));
   app.route(API_BASE_PATH, api);
 

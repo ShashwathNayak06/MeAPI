@@ -154,6 +154,36 @@ cultures and verdict semantics, so a blended rate is meaningless.
 LeetCode's `acSubmissionNum` returns both. We expose them distinctly:
 `leetcode.solved.unique` ← `count` (unique problems accepted);
 `leetcode.accepted.submissions` ← `submissions` (accepted submission count).
+A third number lives in a separate block, `submitStats.totalSubmissionNum`:
+`leetcode.submissions.total` (ALL submissions, accepted or not) and
+`leetcode.problems.attempted` (distinct problems tried). Measured live:
+229 solved / 409 accepted submissions / 631 total submissions / 251 attempted.
+
+### LeetCode lifetime statistics vs locally observed submissions
+The single most important distinction in this provider, because the two differ
+by a factor of eleven on real data.
+
+| | Lifetime | Locally observed |
+|---|---|---|
+| Source | `submitStatsGlobal` / `submitStats` | `recentAcSubmissionList` |
+| Stored as | dated `metric_snapshots` | rows in `problem_submissions` |
+| Live value | **229 solved** | **20 submissions** |
+| Completeness | authoritative | at most 20, accepted only, no backfill |
+| Endpoint field | `stats.lifetime` | `stats.locallyObserved` |
+
+`leetcode.solved.unique` is the headline solved count and is **never** derived
+from stored rows. The stored row count is **never** presented as a solved count.
+Verified cap F25: LeetCode serves at most 20 accepted submissions with no
+cursor, offset or date filter, so this store accrues forward from the first sync
+and whatever was older than that window at first sync is permanently gone.
+
+### `leetcode.acceptance_rate`
+`leetcode.accepted.submissions / leetcode.submissions.total` — the second value
+comes from `totalSubmissionNum`, which is a different block of the response.
+**`null` when that block is absent.** The rate is never computed from the
+locally observed submissions: those are accepted-only, so the arithmetic would
+be `accepted / accepted = 1.0` for every account on earth. `/leetcode/stats`
+returns `locallyObserved.acceptanceRate: null` permanently and by design.
 
 ### `problems.topics.coverage`
 Per tag: number of distinct solved problems carrying that tag, plus that tag's
@@ -187,8 +217,27 @@ resolved.
 
 ### `contests.rating.history`
 The `(participated_at, old_rating, new_rating, rating_change, rank)` series.
-Codeforces provides this fully. LeetCode provides current rating reliably and
-history only partially — gaps are returned as gaps.
+Codeforces provides this fully. LeetCode does too, measured on the live API:
+`userContestRankingHistory` returned all 5 attended contests, agreeing with
+`attendedContestsCount` (an earlier draft of this document called LeetCode's
+history "only partial" - that was an assumption, and the measurement
+contradicts it). What LeetCode does NOT provide is `old_rating` or
+`rating_change` per contest; both are left null rather than inferred by
+differencing, since a non-attended contest between two entries would make the
+difference wrong.
+
+**LeetCode ratings are floats** (1448.625, 1486.357), unlike Codeforces'
+integers. `contest_participations.newRating` is an Int shared by both providers,
+so the exact LeetCode value is preserved in `providerMetadata.ratingExact` and
+`/leetcode/contests` serves it from there. A progression rounded to whole points
+loses real movement, and its final point would not agree with
+`leetcode.contest.rating` (1435.121).
+
+`leetcode.contest.rating`, `leetcode.contest.global_ranking`,
+`leetcode.contest.attended` and `leetcode.contest.top_percentage` are `null` -
+never 0 - for an account that has never entered a contest (finding F27). A
+contest *attended* with 0 problems solved is still a participation; only
+`attended: false` entries are excluded.
 
 ---
 

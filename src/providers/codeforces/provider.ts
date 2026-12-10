@@ -49,6 +49,13 @@ export interface CodeforcesProviderOptions {
    * routine sync is pure waste.
    */
   readonly problemsetCacheTtlDays?: number;
+  /**
+   * How many problems were first seen AFTER the given instant.
+   *
+   * Lets the cache refresh as soon as newly attempted problems exist, instead
+   * of making them wait out the TTL with no difficulty or tags.
+   */
+  readonly countProblemsAddedSince?: (since: Date) => Promise<number>;
   readonly onLimitation?: (capability: string, limitation: Limitation) => Promise<void>;
 }
 
@@ -428,14 +435,38 @@ export function createCodeforcesProvider(
         const lastFetched = Date.parse(ctx.cursor);
         if (!Number.isNaN(lastFetched)) {
           const ageMs = ctx.window.end.getTime() - lastFetched;
-          if (ageMs < cacheTtlMs) {
+
+          // A fresh cache is not sufficient on its own: a problem attempted
+          // since the last enrichment has no difficulty or tags yet, and
+          // making it wait out the TTL would leave difficulty and topic
+          // analytics wrong for up to a week. So the TTL is the *ceiling* on
+          // staleness, not the only trigger.
+          //
+          // Keyed on "problems first seen after the cache timestamp" rather
+          // than "problems missing a rating", because two of the owner's
+          // problems are from an unrated `*special` contest and will never
+          // have one - that test would refetch on every single sync forever.
+          const newlyAttempted =
+            options.countProblemsAddedSince === undefined
+              ? 0
+              : await options.countProblemsAddedSince(new Date(lastFetched));
+
+          if (ageMs < cacheTtlMs && newlyAttempted === 0) {
             const ageDays = Math.floor(ageMs / 86_400_000);
             ctx.logger.info(
               "problem_metadata",
-              `skipping problemset download; cached copy is ${ageDays}d old`,
+              `skipping problemset download; cached copy is ${ageDays}d old and no new problems`,
               { cacheTtlDays: Math.round(cacheTtlMs / 86_400_000) },
             );
             return;
+          }
+
+          if (newlyAttempted > 0) {
+            ctx.logger.info(
+              "problem_metadata",
+              `refreshing problemset early: ${newlyAttempted} newly attempted problem(s) lack metadata`,
+              { cacheAgeDays: Math.floor(ageMs / 86_400_000) },
+            );
           }
         }
       }

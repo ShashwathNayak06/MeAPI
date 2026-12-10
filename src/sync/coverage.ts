@@ -15,7 +15,13 @@
  */
 import type { Prisma, PrismaClient } from "../generated/prisma/client.ts";
 import type { CoverageGapReason, Provider } from "../generated/prisma/enums.ts";
-import { dbDateToLocalDate, localDateToDbDate, type LocalDate } from "../lib/time.ts";
+import {
+  addLocalDays,
+  dbDateToLocalDate,
+  diffLocalDays,
+  localDateToDbDate,
+  type LocalDate,
+} from "../lib/time.ts";
 
 export interface CapabilityState {
   readonly cursor: string | null;
@@ -230,6 +236,89 @@ export async function recordCoverageGap(
       detail: gap.detail ?? null,
     },
   });
+}
+
+/**
+ * What happened when a sliding observation window came back saturated.
+ *
+ * `FIRST_SYNC` - no prior coverage, so there is no interval BETWEEN syncs to
+ *   have lost anything in. What is unreachable is everything before the
+ *   window, which is permanent and is stated as a coverage LIMITATION rather
+ *   than a dated gap (an open-ended "everything before 2026-10-03" gap row
+ *   would be unbounded and unresolvable).
+ * `GAP_RECORDED` - whole calendar days fall between the last date we observed
+ *   and the earliest date in the new window. Those days are genuinely missing.
+ * `SATURATED_NO_DATE_GAP` - the window is contiguous with what we already hold,
+ *   so no day is missing, but a full window with nothing familiar in it means
+ *   entries may still have been lost WITHIN the boundary days. Unquantifiable
+ *   and undated, so it is a limitation, not a gap.
+ */
+export type ObservationWindowOutcome =
+  | "FIRST_SYNC"
+  | "GAP_RECORDED"
+  | "SATURATED_NO_DATE_GAP";
+
+/**
+ * Records what a saturated observation window actually failed to see.
+ *
+ * Providers that expose only "the most recent N items" (LeetCode's
+ * `recentAcSubmissionList`, and any plan-limited feed) can lose history between
+ * syncs, and the naive thing to record - the window's own date range - is
+ * exactly wrong: those are the dates we DO hold, and a gap row subtracts from
+ * coverage, so it would make the API report the data it has as missing.
+ *
+ * The missing interval is the stretch between the last date previously observed
+ * and the earliest date in the new window. This reads coverage BEFORE the
+ * engine widens it for the current batch, which is why it must be called from
+ * `fetch`.
+ */
+export async function recordObservationWindowGap(
+  prisma: PrismaClient | Prisma.TransactionClient,
+  provider: Provider,
+  capability: string,
+  window: {
+    /** Earliest local date present in the saturated window. */
+    readonly from: LocalDate;
+    /** Latest local date present in the saturated window. */
+    readonly to: LocalDate;
+    readonly windowSize: number;
+    readonly reason: CoverageGapReason;
+  },
+): Promise<ObservationWindowOutcome> {
+  const existing = await prisma.providerCoverage.findUnique({
+    where: { provider_capability: { provider, capability } },
+    select: { latestSyncedDate: true },
+  });
+  const previousTo =
+    existing?.latestSyncedDate == null ? null : dbDateToLocalDate(existing.latestSyncedDate);
+
+  if (previousTo === null) return "FIRST_SYNC";
+
+  const gapFrom = addLocalDays(previousTo, 1);
+  const gapTo = addLocalDays(window.from, -1);
+  if (diffLocalDays(gapFrom, gapTo) < 0) {
+    // Contiguous or overlapping: no whole day is unaccounted for.
+    await recordLimitation(prisma, provider, capability, {
+      code: "SEARCH_WINDOW_SATURATED",
+      detail:
+        `The ${window.windowSize}-item window came back full with nothing already ` +
+        `known in it, so items may have been lost within ${previousTo}-${window.from} ` +
+        `even though no whole day is missing.`,
+    });
+    return "SATURATED_NO_DATE_GAP";
+  }
+
+  await recordCoverageGap(prisma, provider, capability, {
+    startDate: gapFrom,
+    endDate: gapTo,
+    reason: window.reason,
+    detail:
+      `The ${window.windowSize}-item window turned over completely between syncs: ` +
+      `the oldest entry it returned is from ${window.from}, but the last date ` +
+      `previously observed was ${previousTo}. Nothing between ${gapFrom} and ` +
+      `${gapTo} was seen, and this provider offers no way to go back for it.`,
+  });
+  return "GAP_RECORDED";
 }
 
 /** Marks gaps inside a successfully synced window as filled. */

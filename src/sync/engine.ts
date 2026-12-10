@@ -386,7 +386,16 @@ export class SyncEngine {
       (outcome) => outcome.errorKind === "UNAUTHORIZED" || outcome.errorKind === "FORBIDDEN",
     );
 
-    const status: SyncStatus = credentialFailure
+    // Same reasoning one step earlier in the chain: if the capability that
+    // resolves the configured handle to an account failed, we do not know whose
+    // data this run collected, so no part of it can be called a success.
+    const identityFailure = failed.some((outcome) =>
+      selected.some(
+        (sync) => sync.capability === outcome.capability && sync.identityCritical === true,
+      ),
+    );
+
+    const status: SyncStatus = credentialFailure || identityFailure
       ? "FAILED"
       : failed.length === 0
         ? aborted
@@ -545,11 +554,20 @@ export class SyncEngine {
         //
         // Coverage only ever widens (LEAST/GREATEST in upsertCoverage), so this
         // can never narrow what a batch's observedRange already recorded.
-        await upsertCoverage(prisma, provider, capability, {
-          observedFrom: toLocalDate(ctx.window.start, this.options.timeZone),
-          observedTo: toLocalDate(ctx.window.end, this.options.timeZone),
-          ...(request.mode === "FULL_BACKFILL" ? { backfillCompleted: true } : {}),
-        });
+        // A capability that can only observe a slice of what it requests (see
+        // `coversRequestedWindow`) must NOT widen coverage to the whole
+        // window - that would claim history it does not have. Its coverage
+        // comes solely from the dates seen in the data, via each batch's
+        // observedRange.
+        if (sync.coversRequestedWindow !== false) {
+          await upsertCoverage(prisma, provider, capability, {
+            observedFrom: toLocalDate(ctx.window.start, this.options.timeZone),
+            observedTo: toLocalDate(ctx.window.end, this.options.timeZone),
+            ...(request.mode === "FULL_BACKFILL" ? { backfillCompleted: true } : {}),
+          });
+        } else if (request.mode === "FULL_BACKFILL") {
+          await upsertCoverage(prisma, provider, capability, { backfillCompleted: true });
+        }
         if (state.earliestSyncedDate !== null && state.latestSyncedDate !== null) {
           await resolveGapsWithin(
             prisma,
