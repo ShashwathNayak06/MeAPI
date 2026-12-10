@@ -1317,3 +1317,200 @@ WAKATIME    profile             SNAPSHOT           2026-12-10..2026-12-10  null.
 
 Every snapshot now claims one date. Before this phase each claimed
 2026-09-10..2026-12-10.
+
+---
+
+## 17. Phase 5B: streaks, consolidated summary, period analytics
+
+### The coverage correction that drove the milestone
+
+**D48 - positive evidence is reliable; negative evidence needs
+exhaustiveness.** This is the asymmetry the whole milestone turns on, and
+Milestone A got it wrong.
+
+Seeing a submission PROVES the day was active, whatever else is missing. NOT
+seeing one proves inactivity only if the source could have shown us
+everything. LeetCode cannot: `recentAcSubmissionList` serves at most the 20
+most recent accepted submissions, so a day inside its *observed range* with no
+stored submission may simply have had its submissions pushed out of the window
+by later ones. Milestone A treated "inside the observed range" as exhaustive
+and so manufactured verified zeros out of a 20-entry cap.
+
+Each capability now declares whether it can establish ABSENCE, derived from its
+recorded limitations rather than stored, so a newly recorded limitation takes
+effect at once. A capability that cannot reports `OBSERVED` for a day with
+activity and `UNKNOWN` for a day without - never `VERIFIED_ZERO`.
+
+**D49 - an absence-destroying limitation is not the same as a coverage
+caveat.** Two explicit lists, because the distinction decides whether real
+measurements survive:
+
+| Destroys absence | Caveat only |
+|---|---|
+| `RECENT_ONLY_NO_BACKFILL` | `DEFAULT_BRANCH_ONLY` |
+| `SEARCH_WINDOW_SATURATED` | `PRIVATE_ACTIVITY_NOT_ITEMISED` |
+| | `PROVIDER_ZERO_FILLS_HISTORY` |
+| | `PLAN_RESTRICTED`, `PROVIDER_STILL_COMPUTING`, `PROVIDER_TIMEZONE_MISMATCH` |
+
+`DEFAULT_BRANCH_ONLY` narrows what `github.commits` MEANS; within that narrower
+definition the sweep really is exhaustive, so a swept day with no commits
+really had no default-branch commits. The metric is named and documented
+narrowly instead, and nothing aggregates it into "no GitHub activity".
+
+`PROVIDER_ZERO_FILLS_HISTORY` was initially classed as absence-destroying, and
+the live run showed that was wrong: it made WakaTime report `exact: false` and
+discarded its three genuinely measured zeros. The adapter already clamps the
+walk to the account's first day and DROPS zeros it cannot attribute (D39), so
+every WakaTime row that reaches the database is attributable. Treating the
+caveat as absence-destroying double-counted one protection and lost real data
+to it. Corrected: WakaTime now reports `exact: true`.
+
+**D50 - completeness is a property of a METRIC, not of a provider.** "GitHub is
+covered" is not a statement this system can make. Each measure carries its own
+capabilities, its own coverage, its own limitations, and a `zeroMeans` string
+saying what a zero on it does and does not assert - for
+`leetcode.accepted_observed` that string is "NOTHING".
+
+**D51 - FUTURE is a fifth state, distinct from UNKNOWN.** A date that has not
+happened is not missing data. Asking for a calendar year in March would
+otherwise charge nine months of unborn dates against coverage and interrupt
+every streak. Future days are excluded from unknown-day counts, from
+coverage percentages and from streak walks, and the heatmap reports
+`daysFuture` separately.
+
+### Streak semantics
+
+**D52 - three rules, and uncertainty is reported rather than hidden.**
+
+1. **Positive evidence extends a streak.** A known qualifying activity makes a
+   day active however incomplete the other providers are.
+2. **An unknown day does not break a streak, but it ends certainty.** It is not
+   inactivity. The streak is a LOWER BOUND with `exact: false` - never silently
+   truncated (which under-reports) and never silently bridged (which invents
+   activity).
+3. **Only a verified zero breaks a streak.** Every contributing measure must
+   cover the day AND be able to prove absence. LeetCode alone can therefore
+   never end a streak.
+
+**Today never breaks a streak.** The day is not over, so "no activity yet" is
+not "no activity". A streak that ran through yesterday continues with
+`includesToday: false` and a note. Treating today as a zero would reset every
+streak at local midnight.
+
+**The longest streak is never a lifetime record.** It is the longest OBSERVED
+run, with `isLowerBound` and the reason. GitHub is swept from 2026-09-10,
+LeetCode can never prove absence, WakaTime starts at account creation - a
+lifetime maximum from that history would be the most misleading number this API
+could produce.
+
+### Consolidated summary
+
+**D53 - platform-specific solves are not a deduplicated total.** 229 LeetCode +
+118 Codeforces = **347 platform-specific solves**, and the field is named
+`platformSpecificSolves` with the caveat in the payload. It is not 347 distinct
+problems: the two platforms' problems are different rows by construction (D28)
+and no cross-platform identity exists to deduplicate against.
+
+**D54 - ratings are never combined.** Codeforces 853 and LeetCode 1435.121 are
+different scales with different populations, formulas and volatility. They are
+reported side by side, each with its own current, peak and `scale` string.
+There is no average and no "primary" rating. Peaks come from the stored
+snapshot SERIES, never from reconstructing history out of event rows.
+
+**D55 - there is no productivity score.** Coding seconds, commits and
+submissions have different units; combining them yields a number with no
+interpretation. The only cross-provider aggregate is a count of ACTIVE DAYS,
+which is unit-free. The payload states this in `noProductivityScore`.
+
+### Period analytics
+
+**D56 - four kinds of change, not one number.**
+
+| Kind | When | `percentage` |
+|---|---|---|
+| `EXACT` | both periods fully covered, baseline non-zero | a number |
+| `UNDEFINED_ZERO_BASELINE` | baseline is 0 | **null** - growth from zero has no percentage. 0 -> 5 is not "+500%" or infinite; it is a start |
+| `LOWER_BOUND_UNKNOWN_COVERAGE` | a period contains unclassifiable days | **null** - the figures are lower bounds and their difference is not a measured change |
+
+**D57 - equivalent elapsed periods.** When the current period is incomplete the
+previous one is truncated to the same number of ELAPSED days, so 10 days of
+December are compared with the first 10 days of November rather than with all
+30. The untruncated bounds are reported in `previous.fullPeriod`.
+
+Truncation applies **only** while the current period is still running. A
+completed November (30 days) against October (31) is NOT truncated: both are
+whole, and calendar months simply differ in length. Truncating there would
+silently drop 31 October - a bug caught by the test suite.
+
+### Live results on real data
+
+```
+GET /analytics/streaks            (2026-12-10, Asia/Kolkata)
+  unified     current 3  (2026-12-08..12-10, includesToday, LOWER BOUND)
+              longest 34 (2026-01-19..02-21, LOWER BOUND, not a lifetime record)
+              active: week 3, month 3, year 101; unknown days 226
+              limitations: DEFAULT_BRANCH_ONLY, PROVIDER_ZERO_FILLS_HISTORY,
+                           RECENT_ONLY_NO_BACKFILL
+  github      current 3  EXACT     longest 3   active/yr 20
+  codeforces  current 0  EXACT     longest 34  active/yr 72
+  leetcode    current 1  not exact longest 3   active/yr 33
+  wakatime    current 0  EXACT     longest 0   active/yr 0
+```
+
+The unified streak is a lower bound while GitHub's is exact, and the reason is
+instructive: 2026-12-07 has no activity anywhere, and because LeetCode can
+never prove absence the unified day is UNKNOWN rather than a zero. GitHub
+scoped on its own can prove its own absence, so its boundary is verified.
+
+```
+GET /summary
+  github      55 repos (41 public / 14 private), 51 commits (42 non-merge),
+              5 PRs, 0 issues, 31 stars; calendar 85 (private scope only)
+  codeforces  lifetime = observed: 118 solved / 122 accepted / 212 total,
+              rate 0.5755, rating 853 (peak 982), 14 contests
+  leetcode    lifetime 229 solved / 409 accepted / 631 total, rate 0.6482
+              OBSERVED 20 submissions / 19 problems, rate null
+              rating 1435.121, 5 contests
+  wakatime    0 seconds over 3 days, all three VERIFIED ZERO
+  platformSpecificSolves 347 = 118 + 229   (not distinct problems)
+  contests 19 = 14 + 5
+```
+
+Codeforces is the one provider whose observed set IS its lifetime set, because
+the API serves the complete submission history. The payload says so rather than
+duplicating the numbers silently.
+
+```
+GET /analytics/comparison?period=month
+  current  2026-12-01..12-31  partial, 10 elapsed days
+  previous 2026-11-01..11-10  TRUNCATED (full: 11-01..11-30)
+  commits  5 vs 2  (+3)   percentage null, LOWER_BOUND_UNKNOWN_COVERAGE
+```
+
+Every change on this dataset is `LOWER_BOUND_UNKNOWN_COVERAGE`, and that is the
+honest answer rather than a defect: LeetCode cannot prove absence, so every
+period contains unclassifiable days and no percentage is defensible. The
+absolute changes remain exact and useful. Percentages will appear as soon as a
+comparison window is fully covered by absence-capable measures - for instance a
+GitHub-scoped or Codeforces-scoped key.
+
+### Privacy verified across seven scope combinations
+
+Active-day counts under the same data, which has one public GitHub commit, one
+private GitHub commit and one Codeforces submission on three separate days:
+
+| Scopes | Active days |
+|---|---|
+| `read:github` | 1 |
+| `read:github` + `read:github:private` | 2 |
+| `read:codeforces` | 1 |
+| `read:github` + `read:codeforces` | 2 |
+| all three | 3 |
+| `read:leetcode` only | 0 |
+| `read:wakatime` only | 0 |
+
+Restricted activity influences no streak, no active-day count, no trend bucket
+and no comparison. The GitHub calendar total is withheld entirely without
+`read:github:private`, because it INCLUDES private activity GitHub will not
+itemise and would therefore leak by comparison; `repositories.private` is
+`null` rather than a count a key could subtract.

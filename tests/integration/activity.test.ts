@@ -121,6 +121,15 @@ afterAll(async () => {
 
 const ALL = ["read:all", "read:github:private", "read:wakatime:projects", "read:system"];
 
+/**
+ * Every capability behind a GitHub heatmap measure.
+ *
+ * A day only rolls up to a single state when EVERY contributing measure can
+ * speak for it, so declaring coverage for a subset correctly yields PARTIAL.
+ * Tests that mean "fully covered" must list them all.
+ */
+const GITHUB_MEASURE_CAPABILITIES = ["commits", "pull_requests", "issues"] as const;
+
 // ---------------------------------------------------------------------------
 // Calendar boundaries
 // ---------------------------------------------------------------------------
@@ -188,16 +197,21 @@ describe("day coverage", () => {
     sweptFrom: "2026-12-01" as LocalDate,
     sweptTo: "2026-12-10" as LocalDate,
     gaps: [],
+    limitations: [],
+    canEstablishAbsence: true,
   };
+  // "Today" for these unit cases: every date below is historical relative to
+  // it, so FUTURE never interferes.
+  const TODAY = "2026-12-31" as LocalDate;
 
   test("a swept day with no activity is a VERIFIED ZERO", () => {
     // 2026-12-09 was looked at and had nothing. That is a measurement.
-    expect(resolveDayCoverage([swept], "2026-12-09" as LocalDate, false)).toBe("VERIFIED_ZERO");
+    expect(resolveDayCoverage([swept], "2026-12-09" as LocalDate, false, TODAY)).toBe("VERIFIED_ZERO");
   });
 
   test("an unswept day with no activity is UNKNOWN, never zero", () => {
     // 2026-11-20 was never looked at. The absence means nothing.
-    expect(resolveDayCoverage([swept], "2026-11-20" as LocalDate, false)).toBe("UNKNOWN");
+    expect(resolveDayCoverage([swept], "2026-11-20" as LocalDate, false, TODAY)).toBe("UNKNOWN");
   });
 
   test("an unresolved gap outranks both ranges", () => {
@@ -206,8 +220,8 @@ describe("day coverage", () => {
       gaps: [{ from: "2026-12-03" as LocalDate, to: "2026-12-04" as LocalDate }],
     };
     // Inside the swept window, but we know we failed to fetch it.
-    expect(resolveDayCoverage([gapped], "2026-12-03" as LocalDate, false)).toBe("UNKNOWN");
-    expect(resolveDayCoverage([gapped], "2026-12-05" as LocalDate, false)).toBe("VERIFIED_ZERO");
+    expect(resolveDayCoverage([gapped], "2026-12-03" as LocalDate, false, TODAY)).toBe("UNKNOWN");
+    expect(resolveDayCoverage([gapped], "2026-12-05" as LocalDate, false, TODAY)).toBe("VERIFIED_ZERO");
   });
 
   test("data outside any recorded sweep still counts as examined", () => {
@@ -220,8 +234,8 @@ describe("day coverage", () => {
       sweptFrom: "2026-09-10" as LocalDate,
       sweptTo: "2026-12-10" as LocalDate,
     };
-    expect(resolveDayCoverage([unswept], "2026-03-01" as LocalDate, false)).toBe("VERIFIED_ZERO");
-    expect(resolveDayCoverage([unswept], "2025-06-01" as LocalDate, false)).toBe("UNKNOWN");
+    expect(resolveDayCoverage([unswept], "2026-03-01" as LocalDate, false, TODAY)).toBe("VERIFIED_ZERO");
+    expect(resolveDayCoverage([unswept], "2025-06-01" as LocalDate, false, TODAY)).toBe("UNKNOWN");
   });
 
   test("a metric from two capabilities is PARTIAL when only one covers the day", () => {
@@ -235,15 +249,15 @@ describe("day coverage", () => {
       observedTo: null,
     };
     // 2026-12-02: GitHub swept it, LeetCode did not.
-    expect(resolveDayCoverage([swept, other], "2026-12-02" as LocalDate, false)).toBe("PARTIAL");
+    expect(resolveDayCoverage([swept, other], "2026-12-02" as LocalDate, false, TODAY)).toBe("PARTIAL");
     // 2026-12-09: both swept it.
-    expect(resolveDayCoverage([swept, other], "2026-12-09" as LocalDate, false)).toBe(
+    expect(resolveDayCoverage([swept, other], "2026-12-09" as LocalDate, false, TODAY)).toBe(
       "VERIFIED_ZERO",
     );
   });
 
   test("no coverage at all is UNKNOWN, not zero", () => {
-    expect(resolveDayCoverage([], "2026-12-09" as LocalDate, false)).toBe("UNKNOWN");
+    expect(resolveDayCoverage([], "2026-12-09" as LocalDate, false, TODAY)).toBe("UNKNOWN");
   });
 });
 
@@ -438,7 +452,7 @@ describe("privacy on unified endpoints", () => {
     // Both GitHub measures, so the day rolls up to a single state rather than
     // PARTIAL - the heatmap is deliberately pessimistic when one contributing
     // capability has never run.
-    for (const capability of ["commits", "pull_requests"]) {
+    for (const capability of GITHUB_MEASURE_CAPABILITIES) {
       await coverage({
         provider: "GITHUB",
         capability,
@@ -540,7 +554,7 @@ describe("GET /activity/heatmap", () => {
         isFinalized: true,
       },
     });
-    for (const capability of ["commits", "pull_requests"]) {
+    for (const capability of GITHUB_MEASURE_CAPABILITIES) {
       await coverage({ provider: "GITHUB", capability, sweptFrom: "2026-12-09", sweptTo: "2026-12-09" });
     }
     await coverage({ provider: "WAKATIME", capability: "daily_summaries", kind: "DAILY_COVERAGE", sweptFrom: "2026-12-09", sweptTo: "2026-12-09" });
@@ -561,7 +575,7 @@ describe("GET /activity/heatmap", () => {
   });
 
   test("every day carries a coverage state and none is blank", async () => {
-    for (const capability of ["commits", "pull_requests"]) {
+    for (const capability of GITHUB_MEASURE_CAPABILITIES) {
       await coverage({ provider: "GITHUB", capability, sweptFrom: "2026-12-05", sweptTo: "2026-12-07" });
     }
     const key = await createTestKey(prisma, { scopes: ["read:github"], name: "hm-cov" });
@@ -588,7 +602,7 @@ describe("GET /activity/heatmap", () => {
   });
 
   test("unknown stretches are reported as ranges, not 365 entries", async () => {
-    for (const capability of ["commits", "pull_requests"]) {
+    for (const capability of GITHUB_MEASURE_CAPABILITIES) {
       await coverage({ provider: "GITHUB", capability, sweptFrom: "2026-12-08", sweptTo: "2026-12-10" });
     }
     const key = await createTestKey(prisma, { scopes: ["read:github"], name: "hm-ranges" });

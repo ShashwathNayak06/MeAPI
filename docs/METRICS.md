@@ -462,3 +462,90 @@ too — so the total is "the total of what you may see", never "everything, of
 which you may see some". Two keys with different scopes legitimately report
 different totals, and the difference between them is deliberately not derivable
 from either. Every analytics response states its row set in `data.visibility`.
+
+---
+
+## Streaks and period analytics (Phase 5B)
+
+### `activity.streak.current` / `activity.streak.longest`
+A run of consecutive **ACTIVE** days. Three rules, and every figure carries its
+own uncertainty:
+
+1. **Positive evidence extends a streak.** A known qualifying activity makes a
+   day active however incomplete the other providers are that day.
+2. **An UNKNOWN day does not break a streak, but it ends certainty.** The
+   streak is reported as a lower bound (`exact: false`, `isLowerBound: true`) —
+   never silently truncated, never silently bridged.
+3. **Only a VERIFIED ZERO breaks a streak.** Every contributing measure must
+   cover the day *and* be able to prove absence.
+
+**Today never breaks a streak.** The day is not over, so "no activity yet" is
+not "no activity"; `includesToday` says whether today contributed.
+
+**`longest` is the longest OBSERVED run, not a lifetime record.** Historical
+coverage is incomplete, so a lifetime maximum is not available and is not
+claimed.
+
+### Who can prove absence
+| Capability | Can prove a zero? | Why |
+|---|---|---|
+| GitHub `commits` | yes | the sweep is exhaustive *for default-branch commits in synced repositories* |
+| GitHub `pull_requests`, `issues` | yes | exhaustive within synced repositories |
+| Codeforces `submissions` | yes | the API serves the complete submission list |
+| Codeforces/LeetCode `contests` | yes | the full participation list is served |
+| **LeetCode `recent_submissions`** | **no** | at most 20 recent accepted submissions. A day with none stored may simply have lost them to later ones |
+| WakaTime `daily_summaries` | yes | the adapter clamps to the attributable window and drops zeros it cannot attribute, so a stored 0 is a measurement |
+
+A limitation that **narrows what a metric means** (`DEFAULT_BRANCH_ONLY`) still
+allows proving absence. A limitation that **truncates a result set**
+(`RECENT_ONLY_NO_BACKFILL`, `SEARCH_WINDOW_SATURATED`) does not.
+
+### Future dates
+A date that has not happened is `FUTURE`, not `UNKNOWN`. Future dates are
+excluded from unknown-day counts, coverage percentages and streak walks. A
+calendar-year heatmap requested in March does not charge nine months of unborn
+dates against coverage.
+
+### `analytics.platform_specific_solves`
+The **sum of per-platform solved counts**, not a count of distinct problems.
+229 LeetCode + 118 Codeforces = 347 platform-specific solves. The platforms'
+problems are different rows by construction (D28) and no cross-platform
+identity exists to deduplicate against, so a "347 distinct problems" reading
+would be false.
+
+### Ratings are never combined
+Codeforces (integer, Elo-like) and LeetCode (fractional) use different scales,
+populations, formulas and volatility. They are reported side by side with a
+`scale` string each. There is no average, no "primary" rating, and no
+cross-platform rating conversion. **Peaks come from the stored snapshot
+series**, never from reconstructing history out of event rows.
+
+### `analytics.change.*` — four kinds of change
+| Kind | Condition | `percentage` |
+|---|---|---|
+| `EXACT` | both periods fully covered, baseline ≠ 0 | a number |
+| `UNDEFINED_ZERO_BASELINE` | baseline = 0 | **null** |
+| `LOWER_BOUND_UNKNOWN_COVERAGE` | a period has unclassifiable days | **null** |
+
+Growth from a zero baseline has no percentage: `0 → 5` is neither "+500%" nor
+infinite, it is a start. The absolute change is the real answer. A percentage
+across a period containing unknown days would be false precision over a lower
+bound.
+
+### Equivalent elapsed periods
+While the current period is **still running**, the previous period is truncated
+to the same number of **elapsed** days — 10 days of December against the first
+10 days of November, not against all 30. `previous.fullPeriod` reports the
+untruncated bounds. A **completed** period is never truncated, even when
+calendar lengths differ (November 30 vs October 31).
+
+### Weeks
+Monday to Sunday, Asia/Kolkata, per ISO-8601 — which is also the Indian
+convention. This is *not* the US Sunday-start week, and the two disagree about
+which week a Sunday belongs to.
+
+### There is no productivity score
+Coding seconds, commits and submissions have different units; combining them
+produces a number with no interpretation. The only cross-provider aggregate is
+a count of **active days**, which is unit-free. Coding duration in particular
+is time an editor reported activity, not a measure of output or effort.

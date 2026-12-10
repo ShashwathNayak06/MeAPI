@@ -523,7 +523,17 @@ export function activityRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
                   from: z.string(),
                   to: z.string(),
                   measures: z.array(
-                    z.object({ key: z.string(), unit: z.string(), label: z.string() }),
+                    z.object({
+                      key: z.string(),
+                      unit: z.string(),
+                      label: z.string(),
+                      zeroMeans: z.string().openapi({
+                        description:
+                          "What a VERIFIED_ZERO on this measure does and does " +
+                          "not assert. For leetcode.accepted_observed it " +
+                          "asserts nothing at all.",
+                      }),
+                    }),
                   ),
                   days: z.array(
                     z.object({
@@ -532,6 +542,7 @@ export function activityRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
                       coverage: z.record(z.string(), z.string()),
                       qualifyingActivity: z.boolean(),
                       overallCoverage: z.string(),
+                      state: z.string(),
                     }),
                   ),
                   totals: z.record(z.string(), z.number()),
@@ -541,6 +552,12 @@ export function activityRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
                     daysVerifiedZero: z.number().int(),
                     daysPartial: z.number().int(),
                     daysUnknown: z.number().int(),
+                    daysFuture: z.number().int().openapi({
+                      description:
+                        "Dates that have not happened. Distinct from UNKNOWN: " +
+                        "nobody failed to collect them, and they must not " +
+                        "dilute a coverage percentage or break a streak.",
+                    }),
                     daysWithActivity: z.number().int().openapi({
                       description:
                         "ORTHOGONAL to the four coverage counts, which " +
@@ -551,6 +568,7 @@ export function activityRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
                     coveredFrom: z.string().nullable(),
                     coveredTo: z.string().nullable(),
                     unknownRanges: z.array(z.object({ from: z.string(), to: z.string() })),
+                    limitations: z.array(z.string()),
                   }),
                   unitsAreNotComparable: z.literal(true),
                   visibility: VisibilitySchema,
@@ -587,7 +605,13 @@ export function activityRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
 
       let result;
       try {
-        result = await queryHeatmap(deps.prisma, visibility, range);
+        result = await queryHeatmap(
+          deps.prisma,
+          visibility,
+          range,
+          deps.env.APP_TIMEZONE,
+          deps.now?.() ?? new Date(),
+        );
       } catch (error) {
         if (error instanceof HeatmapRangeError) throw errors.badRequest(error.message);
         throw error;
