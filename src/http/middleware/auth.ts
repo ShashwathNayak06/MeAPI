@@ -100,6 +100,30 @@ export function authenticate(deps: AppDeps): MiddlewareHandler<AppEnv> {
   };
 }
 
+/**
+ * Guard for UNIFIED endpoints, which have no single provider scope.
+ *
+ * A cross-provider endpoint serves exactly the providers the key is entitled
+ * to, so the gate is "at least one provider scope" and the narrowing happens
+ * inside the query layer (see analytics/visibility.ts). A key with no provider
+ * scope has nothing to aggregate and gets 403 rather than an empty 200, which
+ * would be indistinguishable from "you have no activity".
+ */
+export function requireAnyProviderScope(): MiddlewareHandler<AppEnv> {
+  const anyOf = ["read:github", "read:codeforces", "read:leetcode", "read:wakatime"];
+  return async (c, next) => {
+    const apiKey = c.get("apiKey");
+    if (apiKey === null) throw errors.unauthorized();
+    if (!anyOf.some((scope) => hasScope(apiKey.scopes, scope))) {
+      throw errors.forbidden(
+        `Unified analytics need at least one provider read scope: ${anyOf.join(", ")}. ` +
+          `The response then covers exactly the providers this key may read.`,
+      );
+    }
+    await next();
+  };
+}
+
 /** Route-level scope guard. Use on routes that need more than a valid key. */
 export function requireScope(scope: string): MiddlewareHandler<AppEnv> {
   return async (c, next) => {

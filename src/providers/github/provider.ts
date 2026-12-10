@@ -152,6 +152,10 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   // -------------------------------------------------------------------------
   const profileSync: CapabilitySync<ProfileRecord> = {
     capability: "profile",
+    // Followers, following and the public repository count are current
+    // values with no history endpoint; a series accrues from the daily
+    // snapshots this sync writes.
+    coverageKind: "SNAPSHOT",
     historyLimitReason: "GitHub exposes only the current profile, with no history.",
 
     async *fetch(ctx) {
@@ -230,6 +234,9 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   // -------------------------------------------------------------------------
   const repositoriesSync: CapabilitySync<RepositoryNode> = {
     capability: "repositories",
+    // The repository list is current state, not a dated event stream: a
+    // repository exists now or it does not.
+    coverageKind: "SNAPSHOT",
     historyLimitReason:
       "Repository state (stars, forks, languages) is a current snapshot; " +
       "GitHub publishes no historical series for it.",
@@ -354,6 +361,10 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   // -------------------------------------------------------------------------
   const contributionsSync: CapabilitySync<ContributionsPayload> = {
     capability: "contributions",
+    // GitHub returns one calendar entry per day across the window, so every
+    // day is a measurement or an explicit gap - the one kind that may claim
+    // the requested window.
+    coverageKind: "DAILY_COVERAGE",
     historyLimitReason:
       "GitHub's contributionsCollection accepts at most a one-year range per " +
       "query and reports per-type totals per window, not per day.",
@@ -522,6 +533,9 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   // -------------------------------------------------------------------------
   const commitsSync: CapabilitySync<RestCommit> = {
     capability: "commits",
+    // Itemised commits. Coverage is the range commits were actually observed
+    // in, not the range requested.
+    coverageKind: "EVENT_HISTORY",
     historyLimitReason:
       "Commits are listed per repository from the default branch unless " +
       "configured otherwise; commits on other branches and in repositories " +
@@ -699,6 +713,8 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
   // -------------------------------------------------------------------------
   const pullRequestsSync: CapabilitySync<unknown> = {
     capability: "pull_requests",
+    // Itemised pull requests.
+    coverageKind: "EVENT_HISTORY",
     historyLimitReason:
       "GitHub search returns at most 1,000 results per query, so history is " +
       "fetched in yearly slices; a saturated slice is recorded as a gap.",
@@ -783,6 +799,8 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
 
   const issuesSync: CapabilitySync<unknown> = {
     capability: "issues",
+    // Itemised issues.
+    coverageKind: "EVENT_HISTORY",
     historyLimitReason: pullRequestsSync.historyLimitReason,
 
     async *fetch(ctx) {

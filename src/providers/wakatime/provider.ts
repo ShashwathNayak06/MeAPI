@@ -195,6 +195,9 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const profileSync: CapabilitySync<WakaProfileRecord> = {
     capability: "profile",
+    // Current account attributes, including the timezone every stored date
+    // is expressed in.
+    coverageKind: "SNAPSHOT",
     // Resolves the token to an account AND tells us which timezone every
     // summary date is expressed in. Without it the dates are uninterpretable.
     identityCritical: true,
@@ -305,10 +308,8 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const allTimeSync: CapabilitySync<WakaAllTimeRecord> = {
     capability: "all_time",
-    // The figure describes the account's own lifetime, not the window we asked
-    // for, so coverage must widen over what the provider reports rather than
-    // over the request.
-    coversRequestedWindow: false,
+    // A provider-computed lifetime total.
+    coverageKind: "LIFETIME_REPORTED",
     historyLimitReason:
       "A single lifetime total with no history endpoint. On the free plan " +
       "WakaTime recomputes ranges of a year or more on first request, so an " +
@@ -407,13 +408,10 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const summariesSync: CapabilitySync<WakaSummariesPayload> = {
     capability: "daily_summaries",
-    // CRITICAL, and found by the live run: the walk is clamped to the account's
-    // own first day, so a 90-day FULL_BACKFILL of a 3-day-old account reads 3
-    // days. With the default (true) the engine recorded coverage of
-    // 2026-09-10..2026-12-10 - asserting we hold data for 89 days on which the
-    // account did not exist. Coverage now widens only over dates actually
-    // observed in the data.
-    coversRequestedWindow: false,
+    // One record per local day across the measured window. Note the window
+    // is MEASURED, not requested: the walk is clamped to the account's own
+    // first day because WakaTime zero-fills anything older (F35).
+    coverageKind: "DAILY_COVERAGE",
     historyLimitReason:
       "How far back summaries can be read is a property of the WakaTime plan " +
       "and is MEASURED on each backfill rather than assumed: the walk stops " +
@@ -536,6 +534,11 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
             // the floor, a zero might mean "no account yet" rather than "no
             // coding", and storing it would fabricate a measurement (F35).
             meta: { trustZeroDays: accountEarliest !== null },
+            // What this chunk ACTUALLY asked for. The engine would otherwise
+            // assume the requested window, and since the walk is clamped to
+            // the account's first day, DAILY_COVERAGE would then claim
+            // verified zeros for dates before the account existed.
+            sweptRange: { from: chunkStart, to: chunkEnd },
             ...(parsed.is_truncated === true
               ? { degraded: { reason: "provider flagged this range truncated" } }
               : {}),

@@ -354,6 +354,10 @@ export function normalizeCommit(
 export function commitToEvent(record: CommitRecord): NormalizedEvent {
   return {
     domain: GITHUB_DOMAIN,
+    // The commit's own committedDate.
+    timestampPrecision: "EXACT",
+    provenance: "PROVIDER_EVENT",
+    sourceTable: "github_commits",
     type: "commit",
     // Unique per repository, not globally: forks legitimately share SHAs.
     externalRef: `${record.repoNameWithOwner}@${record.sha}`,
@@ -444,6 +448,10 @@ export function normalizePullRequest(
 export function pullRequestToEvent(record: PullRequestRecord): NormalizedEvent {
   return {
     domain: GITHUB_DOMAIN,
+    // The pull request's createdAt.
+    timestampPrecision: "EXACT",
+    provenance: "PROVIDER_EVENT",
+    sourceTable: "github_pull_requests",
     type: "pull_request",
     externalRef: record.externalId,
     occurredAt: record.openedAt,
@@ -499,6 +507,10 @@ export function normalizeIssue(
 export function issueToEvent(record: IssueRecord): NormalizedEvent {
   return {
     domain: GITHUB_DOMAIN,
+    // The issue's createdAt.
+    timestampPrecision: "EXACT",
+    provenance: "PROVIDER_EVENT",
+    sourceTable: "github_issues",
     type: "issue",
     externalRef: record.externalId,
     occurredAt: record.openedAt,

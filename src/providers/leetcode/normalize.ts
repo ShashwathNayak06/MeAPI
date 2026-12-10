@@ -250,6 +250,10 @@ export function normalizeContests(
 export function contestToEvent(record: LcContestRecord): NormalizedEvent {
   return {
     domain: LEETCODE_DOMAIN,
+    // The contest's startTime. The rating change IS this event (D42).
+    timestampPrecision: "EXACT",
+    provenance: "PROVIDER_EVENT",
+    sourceTable: "contest_participations",
     type: "contest",
     externalRef: record.externalId,
     occurredAt: record.startedAt,
@@ -320,6 +324,10 @@ export function normalizeRecentSubmissions(
 export function submissionToEvent(record: LcSubmissionRecord): NormalizedEvent {
   return {
     domain: LEETCODE_DOMAIN,
+    // recentAcSubmissionList reports a real submission timestamp.
+    timestampPrecision: "EXACT",
+    provenance: "PROVIDER_EVENT",
+    sourceTable: "problem_submissions",
     // Every entry from this endpoint is an ACCEPTED submission by definition.
     type: "problem_solved",
     externalRef: record.externalId,

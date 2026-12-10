@@ -98,6 +98,9 @@ export function createCodeforcesProvider(
   // -------------------------------------------------------------------------
   const profileSync: CapabilitySync<CfProfileRecord> = {
     capability: "profile",
+    // Rating, rank and contribution are current values; the rating SERIES
+    // lives in contest participations, not here.
+    coverageKind: "SNAPSHOT",
     historyLimitReason:
       "Codeforces exposes only the current profile; rating history comes from " +
       "the contests capability.",
@@ -191,6 +194,8 @@ export function createCodeforcesProvider(
   // -------------------------------------------------------------------------
   const contestsSync: CapabilitySync<unknown> = {
     capability: "contests",
+    // Itemised contest participations with their rating changes.
+    coverageKind: "EVENT_HISTORY",
 
     async *fetch(ctx) {
       // user.rating returns the complete history in one call, so there is no
@@ -269,6 +274,8 @@ export function createCodeforcesProvider(
   // -------------------------------------------------------------------------
   const submissionsSync: CapabilitySync<unknown> = {
     capability: "submissions",
+    // Itemised submissions, and Codeforces serves the full history.
+    coverageKind: "EVENT_HISTORY",
     historyLimitReason:
       "Codeforces serves the full submission history, so coverage is limited " +
       "only by the configured backfill start date.",
@@ -403,6 +410,9 @@ export function createCodeforcesProvider(
   // -------------------------------------------------------------------------
   const problemMetadataSync: CapabilitySync<unknown> = {
     capability: "problem_metadata",
+    // Difficulty ratings and tags are current problemset attributes, not a
+    // historical series.
+    coverageKind: "SNAPSHOT",
     historyLimitReason:
       "Difficulty ratings and tags are current problemset attributes, not a " +
       "historical series.",

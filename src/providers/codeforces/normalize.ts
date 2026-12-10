@@ -166,6 +166,10 @@ export function normalizeRatingChange(
 export function contestToEvent(record: CfContestRecord): NormalizedEvent {
   return {
     domain: CODEFORCES_DOMAIN,
+    // Codeforces reports creationTimeSeconds, a real submission instant.
+    timestampPrecision: "EXACT",
+    provenance: "PROVIDER_EVENT",
+    sourceTable: "problem_submissions",
     type: "contest",
     externalRef: record.externalId,
     occurredAt: record.participatedAt,
@@ -286,6 +290,11 @@ export function submissionToEvent(record: CfSubmissionRecord): NormalizedEvent |
   if (!record.isAccepted) return null;
   return {
     domain: CODEFORCES_DOMAIN,
+    // ratingUpdateTimeSeconds is a real instant. The rating change IS this
+    // event, not a second one - see D42.
+    timestampPrecision: "EXACT",
+    provenance: "PROVIDER_EVENT",
+    sourceTable: "contest_participations",
     type: "problem_solved",
     externalRef: record.externalId,
     occurredAt: record.submittedAt,

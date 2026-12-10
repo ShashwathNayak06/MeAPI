@@ -80,6 +80,11 @@ export const errors = {
   forbidden: (message = "This API key lacks the required scope") =>
     new AppError("FORBIDDEN", message),
 
+  /** A malformed request that is not a schema violation: a bad cursor, an
+   * inverted or oversized date range. Same 400 as a validation failure, but
+   * the message carries the explanation rather than a field list. */
+  badRequest: (message: string) => new AppError("VALIDATION_FAILED", message),
+
   notFound: (what = "Resource") => new AppError("NOT_FOUND", `${what} not found`),
 
   conflict: (message: string) => new AppError("CONFLICT", message),

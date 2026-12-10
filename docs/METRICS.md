@@ -392,3 +392,73 @@ range **of equal length**, with absolute and percentage change.
 Per-bucket (`DAY`/`WEEK`/`MONTH`) series for a metric, plus a simple moving
 average over `window` buckets. No forecasting, no smoothing beyond the stated
 moving average, and the window size is always echoed in the response.
+
+---
+
+## Unified activity (Phase 5)
+
+### `activity.qualifying`
+Whether a day saw activity that is the OWNER's, not MeAPI's. Qualifying:
+commits, pull requests, issues, problem submissions, contest participation, and
+non-zero coding time. **Not** qualifying: profile synchronisation, problem
+metadata enrichment, snapshot writes, or a sync job running. Those are this
+system's activity; counting them would make a streak measure "did the scheduler
+run" rather than "did the owner work".
+
+### Day coverage states
+Every heatmap day reports one of four states per measure, and the four
+**partition** the requested range exactly:
+
+| State | Meaning |
+|---|---|
+| `OBSERVED` | Every contributing capability covers this day, and activity was seen |
+| `VERIFIED_ZERO` | Every contributing capability covers this day, and the measurement is zero |
+| `PARTIAL` | Some contributing capabilities cover this day, some do not |
+| `UNKNOWN` | No contributing capability covers this day. **Not zero** |
+
+`daysWithActivity` is **orthogonal** to the partition: a day can have activity
+and still be `PARTIAL`, because something happened and another provider cannot
+speak for that date. A missing record is never a zero.
+
+The states come from two stored ranges per capability — `sweptFrom/sweptTo`
+("where we looked") and `earliest/latestSyncedDate` ("where we found data") —
+plus unresolved coverage gaps, which outrank both.
+
+### `activity.units` — why there is no activity score
+The heatmap returns named measures with separate units and never a combined
+figure:
+
+| Measure | Unit |
+|---|---|
+| `github.commits`, `github.pull_requests` | count |
+| `codeforces.submissions`, `codeforces.accepted` | count |
+| `leetcode.accepted_observed` | count (20-entry window, never a lifetime) |
+| `contests.participated` | count |
+| `wakatime.coding_seconds` | **seconds** |
+
+`3 commits + 7200 seconds = 7208` has no unit and no meaning, and would change
+character entirely if the owner coded one more hour. The only cross-measure
+field is the boolean `qualifyingActivity`.
+
+### Timestamp precision and provenance
+Every timeline entry carries both:
+
+- `timestampPrecision: EXACT` — the provider reported a real instant
+- `timestampPrecision: DATE_ONLY` — the provider reported a local date only;
+  the API returns `occurredAt: null` and `localDate` is authoritative
+
+- `provenance: PROVIDER_EVENT` — an itemised event the provider reported
+- `provenance: PROVIDER_DAILY_SUMMARY` — a daily aggregate standing for an
+  unknown number of underlying actions
+- `provenance: DERIVED` — computed by MeAPI, never a provider statement
+
+A WakaTime coding day is `DATE_ONLY` + `PROVIDER_DAILY_SUMMARY`. It must not be
+counted as one action, and its timestamp must not be read as a measurement.
+
+### Aggregate privacy
+Totals are computed over the **same row set** as their subtotals. If a key
+cannot see private GitHub activity, that activity is excluded from the total
+too — so the total is "the total of what you may see", never "everything, of
+which you may see some". Two keys with different scopes legitimately report
+different totals, and the difference between them is deliberately not derivable
+from either. Every analytics response states its row set in `data.visibility`.

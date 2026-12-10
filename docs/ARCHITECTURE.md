@@ -1188,3 +1188,132 @@ not Prisma `Decimal` wrapper objects:
 
 LeetCode's fractions survive exactly and agree with
 `leetcode.contest.rating` (1435.121); Codeforces' integers render as integers.
+
+---
+
+## 16. Phase 5A: unified timeline, heatmap, and coverage semantics
+
+### New metric and coverage concepts
+
+**D42 - a rating change is not a separate activity.** The brief lists
+"Codeforces rating changes" and "contest participation" as separate timeline
+inputs, but they are the same act: a rating change is the RESULT of entering a
+contest, and Codeforces delivers it at the same instant
+(`ratingUpdateTimeSeconds` *is* the contest event's timestamp). Emitting both
+would double every contest in the timeline and in any "contests entered"
+count - precisely the duplication requirement 2 forbids. So one event carries
+the contest plus its `oldRating`/`newRating`/`ratingChange`, and rating
+PROGRESSION is a separate view over the same rows rather than separate rows.
+
+**D43 - `occurredAt` is null for date-only records.** A WakaTime day covers
+00:00-23:59 and has no single moment. The database stores a placeholder so the
+event sorts into the right day, but the API returns `occurredAt: null` with
+`timestampPrecision: "DATE_ONLY"`, and `localDate` is authoritative. Returning
+a plausible-looking midnight would present a storage artefact as a measurement.
+
+**D44 - coverage has four KINDS, not one shape.** The Phase 4 bug was
+structural: one coverage shape for every capability meant a profile snapshot
+recorded the requested window and so claimed three months of profile history
+where one current value existed. `CoverageKind` splits the claim four ways -
+`SNAPSHOT`, `EVENT_HISTORY`, `DAILY_COVERAGE`, `LIFETIME_REPORTED` - and only
+`DAILY_COVERAGE` may claim the requested window, because only it produces one
+verified record per day. All 18 capabilities across the four providers now
+declare their kind, and the migration retracted the false historical claims by
+collapsing snapshot ranges to their most recent date. Under-claiming is the
+correct direction to be wrong in: a snapshot series rebuilds itself as syncs
+run, whereas a false three-month claim never corrects itself.
+
+**D45 - "where we looked" is a different column from "where we found data".**
+Answering "was this day a verified zero?" needs both, and Phase 4 stored only
+one. `earliest/latestSyncedDate` is where data was FOUND; `sweptFrom/sweptTo`
+is where we LOOKED. A Codeforces sweep of 2026-09-10..today that found
+submissions from 2026-01-19 to 2026-09-06 has an observed range outside its
+swept window in one direction and inside it in the other. A day with no rows
+*inside* the swept window is a measurement; the same day outside it is nothing
+at all. Collapsing the two would force a choice between inventing measurements
+and discarding real ones.
+
+Capabilities report their own swept range when they narrow their fetch, because
+the engine's requested window is not always what was asked for: WakaTime clamps
+the backfill to the account's first day (F35), so assuming the request would
+have made `DAILY_COVERAGE` claim verified zeros for dates before the account
+existed. Caught during live verification.
+
+**D46 - a day's coverage state is a four-way partition, and activity is
+orthogonal.** `OBSERVED`, `VERIFIED_ZERO`, `PARTIAL` and `UNKNOWN` partition
+every requested day exactly, which the API asserts with
+`coverageStatesPartitionTheRange: true`. `daysWithActivity` is deliberately NOT
+part of that sum: a day can have activity and still be `PARTIAL`, because
+something happened and some other provider cannot speak for that date. Rolling
+a mixed day up to `UNKNOWN` would discard a measurement actually held, so mixed
+rolls up to `PARTIAL`.
+
+**D47 - authorization happens before aggregation, and totals are scoped.**
+Single-provider endpoints could filter private rows out of a response. A
+unified aggregate cannot: a heatmap cell, a streak or a total is a NUMBER
+computed over rows, and a number computed over private rows leaks them even
+though no private field appears anywhere. A commit total of 51 beside a public
+subtotal of 40 publishes "11 private commits" by subtraction.
+
+So visibility is resolved once from the key's scopes and becomes part of the
+SQL `WHERE` clause of every aggregate. The consequence is that a total is "the
+total of what you may see", not "everything, of which you may see some" - and
+the response states the row set it was computed over in `data.visibility`.
+Verified live: the same heatmap reports 51 commits to a full key and 40 to a
+`read:github` key, with each one's day values summing to its own total.
+
+### Units are never combined
+
+`/activity/heatmap` returns named measures with their own units and no combined
+score. Adding 3 commits to 7200 seconds gives 7208 of nothing: the sum has no
+unit, no interpretation, and changes meaning entirely if someone codes an extra
+hour. GitHub's green squares get away with one number because they only ever
+count contributions. `unitsAreNotComparable: true` is in the payload, and
+`qualifyingActivity` - the one cross-metric field - is a BOOLEAN, which is a
+defensible union where a weighted sum would not be.
+
+### Deterministic ordering and keyset pagination
+
+The timeline orders by `occurred_at DESC, id DESC`. The id tiebreak is
+load-bearing rather than decorative: the owner's 51 GitHub commits share a
+handful of timestamps, and an `occurred_at`-only cursor would repeat or skip
+rows across pages. The cursor encodes the whole ordering tuple and the seek is
+served by a dedicated `(occurred_at DESC, id DESC)` index, so page 50 costs what
+page 1 costs. Tested with 12 events sharing one timestamp, paged 5 at a time:
+12 distinct rows, no repeats.
+
+### Live results
+
+| | |
+|---|---|
+| Timeline entries | 217 across 4 event types |
+| Heatmap, calendar year 2026 | 365 days, partition exact |
+| `daysObserved` / `VERIFIED_ZERO` / `PARTIAL` / `UNKNOWN` | 3 / 0 / 323 / 39 |
+| `daysWithActivity` (orthogonal) | 101 |
+| Totals | 51 commits, 5 PRs, 212 CF submissions (122 accepted), 20 LeetCode observed, 19 contests, 0 coding seconds |
+| Unknown ranges | 2026-01-01..01-18 and 2026-12-11..12-31 |
+
+The 323 PARTIAL days are correct, not a defect: the providers cover different
+stretches (Codeforces from 2026-01-19, GitHub from 2026-09-10, WakaTime from
+2026-12-08), so a January day is covered by Codeforces and by nothing else.
+Only three days - 2026-12-08, 09 and 10 - have all four providers able to speak
+for them, and all three have activity, which is why `VERIFIED_ZERO` is 0.
+
+### Coverage after the correction
+
+```
+PROVIDER    CAPABILITY          KIND               OBSERVED                SWEPT
+GITHUB      profile             SNAPSHOT           2026-12-10..2026-12-10  null..null
+GITHUB      repositories        SNAPSHOT           2026-12-10..2026-12-10  null..null
+GITHUB      commits             EVENT_HISTORY      2026-09-10..2026-12-10  2026-09-10..2026-12-10
+GITHUB      contributions       DAILY_COVERAGE     2026-09-10..2026-12-10  2026-09-10..2026-12-10
+CODEFORCES  submissions         EVENT_HISTORY      2026-01-19..2026-12-10  2026-09-10..2026-12-10
+LEETCODE    profile             LIFETIME_REPORTED  2026-12-10..2026-12-10  null..null
+LEETCODE    recent_submissions  EVENT_HISTORY      2026-10-03..2026-12-09  2026-09-10..2026-12-10
+WAKATIME    all_time            LIFETIME_REPORTED  2026-12-08..2026-12-10  null..null
+WAKATIME    daily_summaries     DAILY_COVERAGE     2026-12-08..2026-12-10  2026-12-08..2026-12-10
+WAKATIME    profile             SNAPSHOT           2026-12-10..2026-12-10  null..null
+```
+
+Every snapshot now claims one date. Before this phase each claimed
+2026-09-10..2026-12-10.

@@ -19,10 +19,13 @@ import type { PrismaClient } from "../db/client.ts";
 import type { Prisma } from "../generated/prisma/client.ts";
 import type {
   ActivityDomain,
+  CoverageKind as DbCoverageKind,
+  EventProvenance,
   Provider,
   SyncMode as DbSyncMode,
   SyncStatus,
   SyncTrigger,
+  TimestampPrecision,
 } from "../generated/prisma/enums.ts";
 import type { Logger } from "../lib/logger.ts";
 import { sanitizeMetadata } from "../lib/metadata.ts";
@@ -482,6 +485,10 @@ export class SyncEngine {
     const capability = sync.capability;
 
     let batches = 0;
+    // Collected rather than min/maxed in place: narrowing a reassigned `let`
+    // across the fetch loop is not worth fighting, and the union is taken once
+    // after the walk.
+    const reportedSwept: Array<{ from: LocalDate; to: LocalDate }> = [];
     let fetched = 0;
     let created = 0;
     let updated = 0;
@@ -520,6 +527,12 @@ export class SyncEngine {
           batches += 1;
           fetched += rawBatch.items.length;
 
+          // Union of what the batches actually asked for, when they say. Only
+          // a capability knows whether it narrowed its own fetch.
+          if (rawBatch.sweptRange !== undefined) {
+            reportedSwept.push(rawBatch.sweptRange);
+          }
+
           const normalized = sync.normalize(rawBatch, { ...ctx, cursor });
           const nextCursor = sync.nextCursor(normalized, cursor);
 
@@ -529,6 +542,7 @@ export class SyncEngine {
             const persisted = await sync.persist(normalized, tx);
             await this.persistActivityEvents(tx, provider, normalized.events);
             await upsertCoverage(tx, provider, capability, {
+              coverageKind: (sync.coverageKind ?? "EVENT_HISTORY") as DbCoverageKind,
               // Only written when the adapter actually returned one. The
               // CapabilitySync contract says null means "leave it unchanged",
               // and passing it through here overwrote the stored watermark
@@ -573,19 +587,54 @@ export class SyncEngine {
         //
         // Coverage only ever widens (LEAST/GREATEST in upsertCoverage), so this
         // can never narrow what a batch's observedRange already recorded.
-        // A capability that can only observe a slice of what it requests (see
-        // `coversRequestedWindow`) must NOT widen coverage to the whole
-        // window - that would claim history it does not have. Its coverage
-        // comes solely from the dates seen in the data, via each batch's
-        // observedRange.
-        if (sync.coversRequestedWindow !== false) {
+        // WHAT MAY A CAPABILITY CLAIM TO COVER?
+        //
+        // Only DAILY_COVERAGE may claim the requested window, because only it
+        // produces one verified record per day: every day in the window is
+        // either a measurement or an explicit gap.
+        //
+        // SNAPSHOT, LIFETIME_REPORTED and EVENT_HISTORY must not. A profile
+        // snapshot taken today holds one current value, so claiming the 90-day
+        // request asserts three months of profile history that was never
+        // stored; itemised events asking for 90 days and seeing 3 cover 3.
+        // Those kinds take their coverage solely from the dates observed in
+        // the data, via each batch's observedRange (requirement 11).
+        const coverageKind = sync.coverageKind ?? "EVENT_HISTORY";
+        // The window we LOOKED at, recorded for every kind that has one. This
+        // is what makes "no rows on this day" readable as a measured zero
+        // rather than as a blank, without letting any kind but DAILY_COVERAGE
+        // claim the window as data it holds.
+        // What the capability actually swept when it reported it, otherwise the
+        // window it was asked for.
+        const sweptFroms = reportedSwept.map((range) => range.from).sort();
+        const sweptTos = reportedSwept.map((range) => range.to).sort();
+        const sweptFrom =
+          sweptFroms[0] ?? toLocalDate(ctx.window.start, this.options.timeZone);
+        const sweptTo =
+          sweptTos[sweptTos.length - 1] ?? toLocalDate(ctx.window.end, this.options.timeZone);
+        if (coverageKind === "DAILY_COVERAGE") {
           await upsertCoverage(prisma, provider, capability, {
-            observedFrom: toLocalDate(ctx.window.start, this.options.timeZone),
-            observedTo: toLocalDate(ctx.window.end, this.options.timeZone),
+            coverageKind,
+            observedFrom: sweptFrom,
+            observedTo: sweptTo,
+            sweptFrom,
+            sweptTo,
             ...(request.mode === "FULL_BACKFILL" ? { backfillCompleted: true } : {}),
           });
-        } else if (request.mode === "FULL_BACKFILL") {
-          await upsertCoverage(prisma, provider, capability, { backfillCompleted: true });
+        } else if (coverageKind === "EVENT_HISTORY") {
+          await upsertCoverage(prisma, provider, capability, {
+            coverageKind,
+            sweptFrom,
+            sweptTo,
+            ...(request.mode === "FULL_BACKFILL" ? { backfillCompleted: true } : {}),
+          });
+        } else {
+          // SNAPSHOT / LIFETIME_REPORTED: a snapshot looks at "now", not at a
+          // range, so it sweeps no window and claims none.
+          await upsertCoverage(prisma, provider, capability, {
+            coverageKind,
+            ...(request.mode === "FULL_BACKFILL" ? { backfillCompleted: true } : {}),
+          });
         }
         if (state.earliestSyncedDate !== null && state.latestSyncedDate !== null) {
           await resolveGapsWithin(
@@ -692,8 +741,12 @@ export class SyncEngine {
         quantity: event.quantity,
         unit: event.unit,
         isPrivate: event.isPrivate,
-        sourceTable: "provider",
-        sourceId: event.externalRef,
+        timestampPrecision: (event.timestampPrecision ?? "EXACT") as TimestampPrecision,
+        provenance: (event.provenance ?? "PROVIDER_EVENT") as EventProvenance,
+        // Real provenance. This was the literal string "provider", which named
+        // no table and could not be followed back to any row.
+        sourceTable: event.sourceTable ?? "unknown",
+        sourceId: event.sourceId ?? event.externalRef,
         providerMetadata: sanitizeMetadata(event.providerMetadata ?? {})
           .value as Prisma.InputJsonValue,
       })),

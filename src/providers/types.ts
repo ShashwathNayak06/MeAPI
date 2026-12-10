@@ -27,6 +27,17 @@ export type Capability = string;
 
 export type SyncMode = "FULL_BACKFILL" | "INCREMENTAL";
 
+/**
+ * What a coverage row asserts. Mirrors the Prisma enum of the same name, kept
+ * as a string union here so the provider contract does not depend on the
+ * generated client.
+ */
+export type CoverageKind =
+  | "SNAPSHOT"
+  | "EVENT_HISTORY"
+  | "DAILY_COVERAGE"
+  | "LIFETIME_REPORTED";
+
 export interface ConfigStatus {
   readonly configured: boolean;
   /** Names of absent environment variables. Never their values. */
@@ -60,6 +71,17 @@ export interface RawBatch<TRaw> {
   /** Set when the provider served this capability only partially. */
   readonly degraded?: { readonly reason: string };
   /**
+   * The date range this batch ACTUALLY asked the provider for.
+   *
+   * The engine otherwise assumes the requested window, which is wrong whenever
+   * a capability narrows its own fetch. WakaTime clamps the backfill to the
+   * account's first day because the API zero-fills anything older (F35), so an
+   * incremental run asking for the last 7 days may only sweep 3 - and claiming
+   * the other 4 as DAILY_COVERAGE would assert verified zeros for dates before
+   * the account existed.
+   */
+  readonly sweptRange?: { readonly from: LocalDate; readonly to: LocalDate };
+  /**
    * Batch-scoped context the adapter's own normalize() needs but which is not
    * part of the payload - e.g. which repository a page of commits came from.
    * Opaque to the engine.
@@ -84,6 +106,31 @@ export interface NormalizedEvent {
   readonly quantity: number;
   readonly unit: string;
   readonly isPrivate: boolean;
+  /**
+   * Whether `occurredAt` is a real instant or a placeholder.
+   *
+   * Default EXACT. Set DATE_ONLY whenever the provider reported a local date
+   * and nothing finer - a daily coding summary covers 00:00-23:59 and has no
+   * single moment, so its timestamp is a sort key rather than a measurement.
+   * The timeline surfaces this on every entry so a consumer cannot read a
+   * placeholder as a measured time.
+   */
+  readonly timestampPrecision?: "EXACT" | "DATE_ONLY";
+  /**
+   * Whether this is an itemised provider event, a provider daily aggregate, or
+   * something MeAPI derived. A daily aggregate stands for an unknown number of
+   * underlying actions and must not be counted as one action.
+   */
+  readonly provenance?: "PROVIDER_EVENT" | "PROVIDER_DAILY_SUMMARY" | "DERIVED";
+  /**
+   * The table this event was projected from, and the NATURAL key within it
+   * (commit sha, submission id, contest external id) - not the surrogate row
+   * id, which the adapter does not know at normalize() time. Every one of
+   * those tables has a unique constraint on the natural key, so provenance
+   * stays followable.
+   */
+  readonly sourceTable?: string;
+  readonly sourceId?: string;
   /** Sanitised before persistence by sanitizeMetadata(). */
   readonly providerMetadata?: Record<string, unknown>;
 }
@@ -142,18 +189,28 @@ export interface CapabilitySync<TRaw = unknown> {
   readonly historyLimitReason?: string | null;
 
   /**
-   * Whether completing a run means the requested window is actually covered.
+   * What this capability's coverage row actually asserts.
    *
-   * Default true: most capabilities ask the provider for a range and get
-   * everything in it, so a successful run genuinely covers that range.
+   * This replaces the old `coversRequestedWindow` boolean, which could only
+   * say "the window" or "what I saw" and so could not distinguish a profile
+   * SNAPSHOT from itemised EVENT_HISTORY. Phase 4 therefore recorded the
+   * requested window for every profile capability, asserting three months of
+   * profile history where one current value was held (Phase 5 requirement 11).
    *
-   * Set FALSE for a capability that can only ever see a slice of what it asks
-   * for - LeetCode's `recentAcSubmissionList` returns at most 20 accepted
-   * submissions regardless of the range requested. Claiming the window would
-   * assert history we demonstrably do not have, so coverage then widens only
-   * over dates actually observed in the data.
+   *   SNAPSHOT          - a point-in-time value. Coverage is the date taken.
+   *   EVENT_HISTORY     - itemised events. Coverage is the OBSERVED range,
+   *                       never the requested one: asking for 90 days and
+   *                       seeing 3 covers 3.
+   *   DAILY_COVERAGE    - one verified record per day across the window, so
+   *                       every day in it is a measurement or an explicit gap.
+   *                       This is the only kind that may claim the request.
+   *   LIFETIME_REPORTED - a provider-computed lifetime total. Describes all
+   *                       history, proves nothing about any given date.
+   *
+   * Defaults to EVENT_HISTORY, which is the conservative choice: it claims
+   * only what was seen.
    */
-  readonly coversRequestedWindow?: boolean;
+  readonly coverageKind?: CoverageKind;
 
   /**
    * Whether this capability establishes WHOSE data the provider is returning.

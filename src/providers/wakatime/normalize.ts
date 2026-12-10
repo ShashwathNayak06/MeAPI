@@ -272,6 +272,13 @@ export function dayToEvent(record: WakaDayRecord): NormalizedEvent | null {
   if (record.totalSeconds <= 0) return null;
   return {
     domain: WAKATIME_DOMAIN,
+    // A coding DAY, not a moment. `occurredAt` below is the day's start
+    // boundary used as a sort key; WakaTime reports no instant for the
+    // activity itself, and inventing one would be a fabricated measurement
+    // (requirement 2).
+    timestampPrecision: "DATE_ONLY",
+    provenance: "PROVIDER_DAILY_SUMMARY",
+    sourceTable: "coding_day_summaries",
     type: "coding_time",
     externalRef: record.date,
     // Midday in the provider's own day. A coding day is an interval, not an

@@ -6,7 +6,7 @@
  * The capability that needs the most care is `recent_submissions`. LeetCode
  * serves at most 20 accepted submissions with no cursor, offset or date filter
  * (verified cap, F25), so it is an observation WINDOW, not a history:
- *   - it declares `coversRequestedWindow: false`, so a successful run never
+ *   - it declares `coverageKind: "EVENT_HISTORY"`, so a successful run never
  *     claims coverage over a range it could not see
  *   - it records a RECENT_ONLY_NO_BACKFILL limitation permanently
  *   - when the window comes back full AND every entry is new to us, submissions
@@ -165,6 +165,11 @@ export function createLeetCodeProvider(options: LeetCodeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const profileSync: CapabilitySync<LcProfileRecord> = {
     capability: "profile",
+    // These are LeetCode's own lifetime totals. They describe the account's
+    // entire history and prove nothing about any particular date, which is
+    // exactly why they must never be confused with the observed submission
+    // window.
+    coverageKind: "LIFETIME_REPORTED",
     // This is the capability that resolves LEETCODE_USERNAME to an account. If
     // it fails, we do not know whose data the rest of the run collected, so the
     // whole run is FAILED rather than PARTIAL_SUCCESS.
@@ -244,6 +249,8 @@ export function createLeetCodeProvider(options: LeetCodeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const topicsSync: CapabilitySync<LcTopicRecord> = {
     capability: "topics",
+    // Per-tag counts are lifetime figures LeetCode computes.
+    coverageKind: "LIFETIME_REPORTED",
     historyLimitReason:
       "LeetCode reports per-tag solved counts as aggregates only, never per " +
       "submission, so topic history accrues from these snapshots.",
@@ -299,6 +306,8 @@ export function createLeetCodeProvider(options: LeetCodeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const contestsSync: CapabilitySync<unknown> = {
     capability: "contests",
+    // Itemised contest participations.
+    coverageKind: "EVENT_HISTORY",
 
     async *fetch(ctx) {
       const raw = await client.graphql<unknown>(CONTESTS_QUERY, { username }, signalOf(ctx));
@@ -393,9 +402,10 @@ export function createLeetCodeProvider(options: LeetCodeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const recentSubmissionsSync: CapabilitySync<unknown> = {
     capability: "recent_submissions",
-    // THE critical flag: a successful run must never claim coverage over a
-    // range this endpoint cannot see.
-    coversRequestedWindow: false,
+    // Itemised submissions, but only the 20 most recent accepted ones are
+    // ever visible - so coverage is strictly what was observed, and the
+    // RECENT_ONLY_NO_BACKFILL limitation says the rest is unreachable.
+    coverageKind: "EVENT_HISTORY",
     historyLimitReason:
       `LeetCode exposes at most ${RECENT_WINDOW_SIZE} recent ACCEPTED submissions ` +
       "with no cursor, offset or date filter. Older submissions cannot be " +
@@ -525,7 +535,8 @@ export function createLeetCodeProvider(options: LeetCodeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const problemMetadataSync: CapabilitySync<unknown> = {
     capability: "problem_metadata",
-    coversRequestedWindow: false,
+    // Difficulty and tags are current problem attributes.
+    coverageKind: "SNAPSHOT",
     historyLimitReason:
       "Problem difficulty and tags are current attributes, fetched per problem " +
       "for problems that appear in the observation window.",

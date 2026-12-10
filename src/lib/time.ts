@@ -191,3 +191,89 @@ function toUtcDateString(date: Date): LocalDate {
   const day = String(date.getUTCDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
 }
+
+// ---------------------------------------------------------------------------
+// Calendar period boundaries (Phase 5)
+// ---------------------------------------------------------------------------
+//
+// All of these operate on LocalDate strings, which are pure calendar dates in
+// APP_TIMEZONE. That is deliberate: once a date has been resolved to the local
+// calendar, period arithmetic has no timezone component left, so there is no
+// way for a DST or offset bug to creep into a week boundary. Leap years are
+// handled by Date's own arithmetic rather than by day-count tables.
+
+/** Day of week for a calendar date. 1 = Monday ... 7 = Sunday (ISO-8601). */
+export function localWeekday(localDate: LocalDate): number {
+  // Parsed as UTC so the value is the calendar date's weekday and nothing else.
+  const day = new Date(`${localDate}T00:00:00.000Z`).getUTCDay();
+  return day === 0 ? 7 : day;
+}
+
+/**
+ * Monday of the week containing `localDate`.
+ *
+ * Monday-to-Sunday, per the Phase 5 requirement. This is ISO-8601 and the
+ * Indian convention; it is NOT the US Sunday-start week, and the two disagree
+ * about which week a Sunday belongs to - so the choice is stated rather than
+ * inherited from whatever a library defaults to.
+ */
+export function startOfLocalWeek(localDate: LocalDate): LocalDate {
+  return addLocalDays(localDate, -(localWeekday(localDate) - 1));
+}
+
+/** Sunday of the week containing `localDate`. */
+export function endOfLocalWeek(localDate: LocalDate): LocalDate {
+  return addLocalDays(startOfLocalWeek(localDate), 6);
+}
+
+/** First day of the calendar month containing `localDate`. */
+export function startOfLocalMonth(localDate: LocalDate): LocalDate {
+  return `${localDate.slice(0, 7)}-01` as LocalDate;
+}
+
+/**
+ * Last day of the calendar month containing `localDate`.
+ *
+ * Found by stepping to the first of the next month and back one day, so
+ * February in a leap year needs no special case.
+ */
+export function endOfLocalMonth(localDate: LocalDate): LocalDate {
+  const year = Number(localDate.slice(0, 4));
+  const month = Number(localDate.slice(5, 7));
+  const nextYear = month === 12 ? year + 1 : year;
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const firstOfNext =
+    `${String(nextYear).padStart(4, "0")}-${String(nextMonth).padStart(2, "0")}-01` as LocalDate;
+  return addLocalDays(firstOfNext, -1);
+}
+
+/** 1 January of the year containing `localDate`. */
+export function startOfLocalYear(localDate: LocalDate): LocalDate {
+  return `${localDate.slice(0, 4)}-01-01` as LocalDate;
+}
+
+/** 31 December of the year containing `localDate`. */
+export function endOfLocalYear(localDate: LocalDate): LocalDate {
+  return `${localDate.slice(0, 4)}-12-31` as LocalDate;
+}
+
+/** Inclusive day count. Same day = 1, not 0. */
+export function localDaysInclusive(from: LocalDate, to: LocalDate): number {
+  return diffLocalDays(from, to) + 1;
+}
+
+/**
+ * The equivalent earlier period of the same length, immediately before `from`.
+ *
+ * Used for previous-period comparisons. Length is preserved rather than
+ * snapping to a calendar unit, because comparing a 10-day stretch against the
+ * previous whole month is the comparison error requirement 6 forbids.
+ */
+export function previousPeriod(
+  from: LocalDate,
+  to: LocalDate,
+): { from: LocalDate; to: LocalDate } {
+  const length = localDaysInclusive(from, to);
+  const previousTo = addLocalDays(from, -1);
+  return { from: addLocalDays(previousTo, -(length - 1)), to: previousTo };
+}

@@ -12,6 +12,7 @@ import { authenticate } from "./http/middleware/auth.ts";
 import { createErrorHandler, notFoundHandler } from "./http/middleware/error.ts";
 import { accessLog, requestId } from "./http/middleware/observability.ts";
 import { FixedWindowRateLimiter, rateLimit } from "./http/middleware/rate-limit.ts";
+import { activityRoutes } from "./http/routes/activity.ts";
 import { codeforcesRoutes } from "./http/routes/codeforces.ts";
 import { githubRoutes } from "./http/routes/github.ts";
 import { healthRoutes } from "./http/routes/health.ts";
@@ -56,6 +57,7 @@ export function createApp(deps: AppDeps): CreatedApp {
   api.route("/", codeforcesRoutes(deps));
   api.route("/", leetcodeRoutes(deps));
   api.route("/", wakatimeRoutes(deps));
+  api.route("/", activityRoutes(deps));
   api.route("/", syncRoutes(deps));
   app.route(API_BASE_PATH, api);
 

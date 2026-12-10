@@ -14,7 +14,7 @@
  *      "nothing happened" from "never synced" (requirement 4/5).
  */
 import type { Prisma, PrismaClient } from "../generated/prisma/client.ts";
-import type { CoverageGapReason, Provider } from "../generated/prisma/enums.ts";
+import type { CoverageGapReason, CoverageKind, Provider } from "../generated/prisma/enums.ts";
 import {
   addLocalDays,
   dbDateToLocalDate,
@@ -27,6 +27,8 @@ export interface CapabilityState {
   readonly cursor: string | null;
   readonly earliestSyncedDate: LocalDate | null;
   readonly latestSyncedDate: LocalDate | null;
+  readonly sweptFrom: LocalDate | null;
+  readonly sweptTo: LocalDate | null;
   readonly backfillCompleted: boolean;
   readonly historyLimitReason: string | null;
 }
@@ -43,6 +45,8 @@ export async function readCapabilityState(
   if (row === null) {
     return {
       cursor: null,
+      sweptFrom: null,
+      sweptTo: null,
       earliestSyncedDate: null,
       latestSyncedDate: null,
       backfillCompleted: false,
@@ -52,6 +56,8 @@ export async function readCapabilityState(
 
   return {
     cursor: row.cursor,
+    sweptFrom: row.sweptFrom == null ? null : dbDateToLocalDate(row.sweptFrom),
+    sweptTo: row.sweptTo == null ? null : dbDateToLocalDate(row.sweptTo),
     earliestSyncedDate:
       row.earliestSyncedDate === null ? null : dbDateToLocalDate(row.earliestSyncedDate),
     latestSyncedDate:
@@ -63,6 +69,15 @@ export async function readCapabilityState(
 
 export interface CoverageUpdate {
   readonly cursor?: string | null;
+  /** What this row asserts; see the CoverageKind enum. */
+  readonly coverageKind?: CoverageKind;
+  /**
+   * The window the capability asked for and completed. Widens like the
+   * observed range does, because sweeping 2026-09-10..2026-12-10 and later
+   * 2026-12-04..2026-12-11 means both stretches have now been looked at.
+   */
+  readonly sweptFrom?: LocalDate | null;
+  readonly sweptTo?: LocalDate | null;
   readonly observedFrom?: LocalDate | null;
   readonly observedTo?: LocalDate | null;
   readonly backfillCompleted?: boolean;
@@ -89,19 +104,24 @@ export async function upsertCoverage(
   const to = update.observedTo == null ? null : localDateToDbDate(update.observedTo);
   const cursor = update.cursor === undefined ? null : update.cursor;
   const touchCursor = update.cursor !== undefined;
+  const sweptFrom = update.sweptFrom == null ? null : localDateToDbDate(update.sweptFrom);
+  const sweptTo = update.sweptTo == null ? null : localDateToDbDate(update.sweptTo);
 
   await tx.$executeRaw`
     INSERT INTO provider_coverage (
-      id, provider, capability, earliest_synced_date, latest_synced_date,
-      cursor, cursor_updated_at, backfill_completed, history_limit_reason,
-      last_verified_at
+      id, provider, capability, coverage_kind, earliest_synced_date,
+      latest_synced_date, swept_from, swept_to, cursor, cursor_updated_at,
+      backfill_completed, history_limit_reason, last_verified_at
     )
     VALUES (
       gen_random_uuid()::text,
       ${provider}::"Provider",
       ${capability},
+      ${update.coverageKind ?? "EVENT_HISTORY"}::"CoverageKind",
       ${from}::date,
       ${to}::date,
+      ${sweptFrom}::date,
+      ${sweptTo}::date,
       ${cursor},
       CASE WHEN ${touchCursor} THEN now() ELSE NULL END,
       ${update.backfillCompleted ?? false},
@@ -109,6 +129,9 @@ export async function upsertCoverage(
       now()
     )
     ON CONFLICT (provider, capability) DO UPDATE SET
+      -- Declared by the capability, so a corrected declaration takes effect
+      -- on the next sync rather than needing a migration.
+      coverage_kind = EXCLUDED.coverage_kind,
       earliest_synced_date = LEAST(
         provider_coverage.earliest_synced_date,
         COALESCE(EXCLUDED.earliest_synced_date, provider_coverage.earliest_synced_date)
@@ -116,6 +139,15 @@ export async function upsertCoverage(
       latest_synced_date = GREATEST(
         provider_coverage.latest_synced_date,
         COALESCE(EXCLUDED.latest_synced_date, provider_coverage.latest_synced_date)
+      ),
+      -- Where we LOOKED, widened the same way as where we FOUND data.
+      swept_from = LEAST(
+        provider_coverage.swept_from,
+        COALESCE(EXCLUDED.swept_from, provider_coverage.swept_from)
+      ),
+      swept_to = GREATEST(
+        provider_coverage.swept_to,
+        COALESCE(EXCLUDED.swept_to, provider_coverage.swept_to)
       ),
       cursor = CASE WHEN ${touchCursor} THEN EXCLUDED.cursor ELSE provider_coverage.cursor END,
       cursor_updated_at = CASE
