@@ -65,7 +65,37 @@ export const EnvSchema = z.object({
   LEETCODE_SESSION: z.string().optional(),
   LEETCODE_CSRF_TOKEN: z.string().optional(),
   CODEFORCES_HANDLE: z.string().optional(),
+  /**
+   * Personal OAuth token (`waka_tok_...`), sent as `Authorization: Bearer`.
+   *
+   * This - not WAKATIME_API_KEY - is what the REST API accepts. Since
+   * 2026-11-01 WakaTime restricts API keys to editor plugins and answers every
+   * read endpoint with HTTP 403 and "API Keys are only for plugins, use your
+   * personal oauth token". Verified live on 2026-12-10 across four auth
+   * encodings and five endpoints (F30).
+   */
+  WAKATIME_OAUTH_TOKEN: z.string().optional(),
+  /**
+   * The plugin API key. Accepted here ONLY so the wrong-credential-type case
+   * can be detected and reported as an actionable message rather than a bare
+   * 403, and so a value pasted here is matched by the log redaction patterns.
+   * It is never sent to the REST API.
+   */
   WAKATIME_API_KEY: z.string().optional(),
+  /**
+   * How many recent days an incremental sync re-fetches.
+   *
+   * WakaTime summaries are REVISABLE: today's total grows all day, and earlier
+   * days receive late heartbeats when a machine reconnects. Only re-reading
+   * "since the last sync" would freeze those stale, so a window of recent days
+   * is always re-read and overwritten.
+   */
+  WAKATIME_OVERLAP_DAYS: z.coerce.number().int().min(1).max(90).default(7),
+  /**
+   * Days per summaries request. WakaTime documents no maximum span, so this is
+   * conservative and configurable rather than assumed.
+   */
+  WAKATIME_SUMMARY_CHUNK_DAYS: z.coerce.number().int().min(1).max(180).default(7),
 
   SYNC_SCHEDULER_ENABLED: booleanish.default(false),
   SYNC_BACKFILL_START_DATE: z

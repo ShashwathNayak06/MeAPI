@@ -370,9 +370,12 @@ export function codeforcesRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
     contestId: z.string(),
     name: z.string(),
     rank: z.number().int().nullable(),
-    oldRating: z.number().int().nullable(),
-    newRating: z.number().int().nullable(),
-    ratingChange: z.number().int().nullable(),
+    // Not `.int()`: the column is DECIMAL(10,3), shared with LeetCode, whose
+    // ratings are fractional. Codeforces' own values are whole numbers and
+    // serialise as such.
+    oldRating: z.number().nullable(),
+    newRating: z.number().nullable(),
+    ratingChange: z.number().nullable(),
     participatedAt: z.string(),
     localDate: z.string(),
   });
@@ -387,9 +390,10 @@ export function codeforcesRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
       contestId: row.contest.externalId,
       name: row.contest.name,
       rank: row.rank,
-      oldRating: row.oldRating,
-      newRating: row.newRating,
-      ratingChange: row.ratingChange,
+      // Prisma returns Decimal objects; Number() renders them as JSON numbers.
+      oldRating: row.oldRating === null ? null : Number(row.oldRating),
+      newRating: row.newRating === null ? null : Number(row.newRating),
+      ratingChange: row.ratingChange === null ? null : Number(row.ratingChange),
       participatedAt: row.participatedAt.toISOString(),
       localDate: dbDateToLocalDate(row.localDate),
     }));

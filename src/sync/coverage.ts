@@ -146,7 +146,25 @@ export type LimitationCode =
   /** The provider's plan or policy restricts how far back history goes. */
   | "PROVIDER_HISTORY_RESTRICTED"
   /** Only recent records are exposed; older history can never be backfilled. */
-  | "RECENT_ONLY_NO_BACKFILL";
+  | "RECENT_ONLY_NO_BACKFILL"
+  /**
+   * The provider's PLAN restricts the readable window, and the boundary here
+   * was MEASURED against the live account rather than taken from documentation.
+   * Distinct from PROVIDER_HISTORY_RESTRICTED, which is a policy that applies
+   * to everyone; this one is specific to what this account can actually read.
+   */
+  | "PLAN_RESTRICTED"
+  /**
+   * The provider aggregates days in a different timezone than APP_TIMEZONE.
+   * Already-summed days cannot be re-cut into another zone, so the dates are
+   * the provider's and this says so instead of shifting them.
+   */
+  | "PROVIDER_TIMEZONE_MISMATCH"
+  /**
+   * The provider served a figure it is still recomputing, so the value is
+   * provisional and will settle on a later sync.
+   */
+  | "PROVIDER_STILL_COMPUTING";
 
 export interface Limitation {
   readonly code: LimitationCode;

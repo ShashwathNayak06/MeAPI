@@ -9,6 +9,7 @@
  */
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { describeFreshness } from "../../lib/freshness.ts";
+import { resolveEnablement } from "../../lib/integration-state.ts";
 import { dbDateToLocalDate } from "../../lib/time.ts";
 import { capabilitiesFor } from "../../providers/registry.ts";
 import type { ProviderKey } from "../../providers/types.ts";
@@ -29,7 +30,7 @@ const REQUIRED_ENV: Record<ProviderKey, readonly string[]> = {
   GITHUB: ["GITHUB_USERNAME", "GITHUB_TOKEN"],
   LEETCODE: ["LEETCODE_USERNAME"],
   CODEFORCES: ["CODEFORCES_HANDLE"],
-  WAKATIME: ["WAKATIME_API_KEY"],
+  WAKATIME: ["WAKATIME_OAUTH_TOKEN"],
 };
 
 const integrationsRoute = createRoute({
@@ -113,9 +114,20 @@ export function integrationRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
         now,
       );
 
+      // A boolean cannot say WHY a provider is not syncing; this can.
+      const enablement = resolveEnablement({
+        enabled: row?.enabled ?? false,
+        configuredAt: row?.configuredAt ?? null,
+        disabledByOwnerAt: row?.disabledByOwnerAt ?? null,
+        configured,
+      });
+
       return {
         provider,
         enabled: row?.enabled ?? false,
+        state: enablement.state,
+        stateReason: enablement.reason,
+        schedulable: enablement.schedulable,
         configured,
         externalUsername: row?.externalUsername ?? null,
         syncIntervalMinutes: row?.syncIntervalMinutes ?? 0,

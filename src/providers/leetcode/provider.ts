@@ -359,20 +359,17 @@ export function createLeetCodeProvider(options: LeetCodeProviderOptions): DataPr
         const data = {
           provider: "LEETCODE" as const,
           rank: contest.ranking,
-          // `newRating` is an Int because Codeforces ratings are integers, and
-          // LeetCode's are not (1448.62). The rounded value keeps the shared
-          // column usable for cross-provider queries; the exact one goes to
-          // providerMetadata, because a rating PROGRESSION rounded to whole
-          // points loses real movement - and a final history point of 1435
-          // would not even agree with the current rating of 1435.121.
-          newRating: Math.round(contest.rating),
+          // Stored exactly. `newRating` is DECIMAL(10,3), so LeetCode's
+          // fractional ratings (1448.625) are first-class numeric data rather
+          // than a rounded column shadowed by a copy in providerMetadata.
+          // oldRating/ratingChange stay null: LeetCode does not report them,
+          // and differencing adjacent history entries would be wrong whenever
+          // a non-attended contest sits between two entries.
+          newRating: contest.rating,
           problemsSolved: contest.problemsSolved,
           totalProblems: contest.totalProblems,
           participatedAt: contest.startedAt,
           localDate: localDateToDbDate(contest.localDate),
-          providerMetadata: sanitizeMetadata({
-            ratingExact: contest.rating,
-          }).value as Prisma.InputJsonValue,
         };
 
         await db.contestParticipation.upsert({

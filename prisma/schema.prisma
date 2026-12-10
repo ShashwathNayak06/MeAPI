@@ -172,7 +172,25 @@ model Profile {
 model Integration {
   id       String   @id @default(cuid())
   provider Provider @unique
+  /// The EFFECTIVE switch the scheduler reads. Derived from the two timestamps
+  /// below plus whether credentials are currently present; never the sole
+  /// record of intent, because a false here is ambiguous on its own.
   enabled  Boolean  @default(false)
+
+  /// First time credentials for this provider were observed present.
+  ///
+  /// Distinguishes NEVER_CONFIGURED from CONFIGURATION_REMOVED: both have no
+  /// credentials now, but only the second ever worked, and only the second
+  /// should keep serving the data it already synced.
+  configuredAt DateTime? @map("configured_at") @db.Timestamptz(3)
+  /// Set ONLY when the owner explicitly turns this integration off.
+  ///
+  /// This is the field that makes "disabled" mean something. `enabled = false`
+  /// alone cannot distinguish "the owner switched it off" from "no credentials
+  /// were present when the row was created", and `lastSuccessfulSyncAt == null`
+  /// is a poor proxy - it also matches a provider configured correctly whose
+  /// first sync has not run or has only ever failed.
+  disabledByOwnerAt DateTime? @map("disabled_by_owner_at") @db.Timestamptz(3)
 
   /// Handle/username on the external service (GitHub login, CF handle, ...).
   externalUsername String? @map("external_username")
@@ -615,9 +633,13 @@ model ContestParticipation {
   contestId String   @unique @map("contest_id")
 
   rank           Int?
-  oldRating      Int? @map("old_rating")
-  newRating      Int? @map("new_rating")
-  ratingChange   Int? @map("rating_change")
+  /// Decimal, not Int: Codeforces ratings are whole numbers but LeetCode's are
+  /// not (1448.625). Decimal(10,3) holds both exactly, so a rating progression
+  /// is first-class numeric data that analytics can ORDER BY and average -
+  /// rather than an Int column shadowed by an exact copy in providerMetadata.
+  oldRating      Decimal? @map("old_rating") @db.Decimal(10, 3)
+  newRating      Decimal? @map("new_rating") @db.Decimal(10, 3)
+  ratingChange   Decimal? @map("rating_change") @db.Decimal(10, 3)
   problemsSolved Int? @map("problems_solved")
   totalProblems  Int? @map("total_problems")
   /// LeetCode reports this; Codeforces does not.
@@ -649,8 +671,30 @@ model CodingDaySummary {
   /// The provider's own human string, kept verbatim for display parity.
   humanReadableTotal String? @map("human_readable_total")
   /// False while the provider may still append heartbeats to this day.
+  ///
+  /// Today is never finalized, and neither is any day still inside the
+  /// re-fetch overlap window: WakaTime accepts late heartbeats, so a summary is
+  /// a REVISABLE record, not an append-only fact.
   isFinalized Boolean  @default(false) @map("is_finalized")
   syncedAt    DateTime @default(now()) @map("synced_at") @db.Timestamptz(3)
+  /// How many times this day's figure has been rewritten by a later sync, and
+  /// what it last changed from. Makes "the number moved" observable rather than
+  /// silent.
+  revisionCount Int  @default(0) @map("revision_count")
+  previousTotalSeconds Int? @map("previous_total_seconds")
+
+  /// The UTC instants the provider says this local day spans, kept verbatim so
+  /// a consumer can prove which UTC interval the date covered without
+  /// re-deriving it from a timezone that may since have changed.
+  rangeStart DateTime? @map("range_start") @db.Timestamptz(3)
+  rangeEnd   DateTime? @map("range_end") @db.Timestamptz(3)
+  /// The IANA zone the PROVIDER aggregated this day in.
+  ///
+  /// Not necessarily APP_TIMEZONE. An already-aggregated day cannot be
+  /// re-bucketed into another zone, so when these differ the date is recorded
+  /// as the provider's and a limitation says so - shifting it would invent a
+  /// number (requirement 7).
+  providerTimezone String? @map("provider_timezone")
 
   /// Sanitized provider extras (range labels, timezone reported, ...) (D18).
   providerMetadata Json @default("{}") @map("provider_metadata")

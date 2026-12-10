@@ -390,14 +390,21 @@ exact versions; keep them that way.
 | 1 | Architecture, schema, metric definitions | done |
 | 2 | App skeleton, DB, auth, health, docs | **done** |
 | 3 | GitHub integration + sync engine | **done** |
-| 4 | Codeforces **done**, LeetCode **done**, WakaTime next | in progress |
+| 4 | Codeforces, LeetCode, WakaTime adapters | **done** (WakaTime awaiting an OAuth token) |
 | 5 | Unified activity projections + analytics | |
 | 6 | Docker image, CI, security review, deployment docs | |
 
 Phase 4 did Codeforces first: it is the only fully documented, stable,
 auth-free API of the four, which made it the best shakedown for the adapter
-contract before taking on LeetCode's unofficial endpoint. Neither adapter
-needed a single change to the sync engine, which was the point of the exercise;
-LeetCode did add two pieces of domain-neutral *core* contract -
-`identityCritical` and `recordObservationWindowGap()` - because a sliding
-"most recent N" window is a general problem, not a LeetCode one.
+contract before taking on LeetCode's unofficial endpoint and WakaTime's
+plan-restricted one. No adapter needed a change to the sync engine itself,
+which was the point of the exercise. Two pieces of domain-neutral *core*
+contract were added along the way, both because the problem is general rather
+than provider-specific: `identityCritical` (a capability that establishes whose
+data this is) and `recordObservationWindowGap()` (a sliding "most recent N"
+feed losing history between syncs).
+
+**WakaTime needs a personal OAuth token, not the plugin API key.** Since
+2026-11-01 WakaTime restricts API keys to editor plugins and refuses every REST
+read endpoint. Create a token at <https://wakatime.com/oauth> and set
+`WAKATIME_OAUTH_TOKEN`; see `docs/ARCHITECTURE.md` F30/F31.

@@ -243,8 +243,10 @@ describe("synchronisation", () => {
       where: { provider: "CODEFORCES" },
       orderBy: { participatedAt: "asc" },
     });
-    expect(rows.map((r) => r.newRating)).toEqual([1456, 1572]);
-    expect(rows.map((r) => r.ratingChange)).toEqual([56, 116]);
+    // The column is DECIMAL(10,3) now (shared with LeetCode's fractional
+    // ratings); Codeforces' integers must survive the widening exactly.
+    expect(rows.map((r) => Number(r.newRating))).toEqual([1456, 1572]);
+    expect(rows.map((r) => Number(r.ratingChange))).toEqual([56, 116]);
   });
 
   test("a contest at 18:35Z lands on the next IST day", async () => {

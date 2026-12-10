@@ -842,3 +842,131 @@ has synced, the stored preference wins. (Residual: configuring a provider and
 disabling it *before* its first successful sync is undone by a re-seed -
 recoverable in one request, and better than a provider that silently never
 syncs.)
+
+---
+
+## 14. Phase 4.3: WakaTime
+
+### Newly verified external API facts
+
+Verified against `https://wakatime.com/api/v1` on 2026-12-10.
+
+| # | Finding | Consequence |
+|---|---------|-------------|
+| F30 | **The plugin API key no longer works for reading.** Since 2026-11-01 WakaTime restricts API keys to editor plugins and answers every read endpoint with HTTP 403 `"API Keys are only for plugins, use your personal oauth token (https://wakatime.com/oauth) instead."` Measured across four encodings (`Basic b64(key)`, `Basic b64(key:)`, `Bearer key`, `?api_key=`) and five endpoints (`/users/current`, `/all_time_since_today`, `/stats/last_7_days`, `/summaries`, `/projects`): **20 of 20 refused**. The published docs at `/developers` still describe Basic-auth API keys, so the documentation is stale relative to the service. | Reads require a **personal OAuth token** (`waka_tok_...`) over `Authorization: Bearer`. `WAKATIME_OAUTH_TOKEN` is the configured credential; `WAKATIME_API_KEY` is accepted by the config schema only so the wrong-credential case can be *named*, and is never sent. |
+| F31 | `Bearer <plugin key>` answers **401 "Unauthorized"** with no explanation - the plugin-specific 403 text appears only on the Basic-auth path. | A client that correctly uses Bearer therefore gets the *least* informative error for the *most* likely misconfiguration. So the client refuses a plugin-key-shaped credential **pre-flight**, before any request: the operator is told it is the wrong kind of credential rather than that it is "expired or revoked", and a write credential is never sent to a read endpoint. Verified: 0 requests made. |
+| F32 | `summaries` returns one entry per local day with `grand_total.total_seconds` plus five breakdown arrays (`languages`, `projects`, `editors`, `operating_systems`, `categories`), and **each array sums to the grand total independently**. | They are five decompositions of the same seconds, not five contributions to it. The day total is read from `grand_total` and never by summing breakdowns; summing all five would report 5x the real time. Every breakdown response carries `dimensionsAreAdditive: false`. |
+| F33 | `range.date` is already aggregated **00:00-23:59 in the account's own timezone**, and `range.timezone` names that zone. | An already-summed day cannot be re-cut into another zone - the per-second detail is gone. So dates are stored verbatim and a mismatch with `APP_TIMEZONE` records a `PROVIDER_TIMEZONE_MISMATCH` limitation instead of being "corrected". Shifting the date would relabel one zone's midnight as another's. |
+| F34 | Documented rate guidance is "fewer than 10 requests per second averaged over any 5 minute period", and free accounts have ranges of a year or more **recomputed on first request** (`is_up_to_date: false`). | Requests are spaced 250ms apart. A not-up-to-date lifetime total is recorded as `PROVIDER_STILL_COMPUTING` rather than presented as settled. |
+
+### Live synchronisation result: BLOCKED, and why
+
+**No real WakaTime synchronisation was performed, because the configured
+credential cannot read the API.** The key in `.env` is a plugin API key
+(`waka_` + UUID, the format WakaTime issues at `/settings/api-key`), and F30
+is categorical: every read endpoint refuses it.
+
+What *was* verified live, end to end:
+
+- all four auth encodings against five endpoints, 20/20 refused (F30);
+- `Bearer <plugin key>` returns 401, not the explanatory 403 (F31);
+- `checkWakaTimeConfig()` detects the case from the environment alone and
+  reports the actionable reason, so `bun run sync:now -- --provider wakatime`
+  exits `SKIPPED` with the fix in the log line rather than failing obscurely;
+- the client refuses the credential pre-flight with **0 requests made**.
+
+Everything that does not depend on the credential is implemented and tested
+against a 54-test offline suite built from the documented and verified payload
+shapes: the three capabilities, the measured-retention walk, revision
+handling, the timezone rule, the five non-additive dimensions, scope-gated
+project names, and all eight endpoints.
+
+**To unblock:** create a personal OAuth token at https://wakatime.com/oauth and
+set `WAKATIME_OAUTH_TOKEN` in `.env`. The existing `WAKATIME_API_KEY` can stay
+exactly where it is - the editor plugins still need it.
+
+### WakaTime-specific decisions
+
+**D32 - the accessible window is MEASURED, never assumed.** Nothing in the
+adapter hardcodes a retention period. The backfill walks backwards in chunks
+and lets the provider say where the wall is: a 402, or an empty chunk inside a
+range `all_time` says has data. The boundary it finds is recorded as a
+`PLAN_RESTRICTED` limitation naming the actual date and day count, and the
+stretch the account has but the plan will not serve becomes a coverage gap.
+A different plan therefore reports a different number with no code change -
+which is the property the tests assert, by measuring a 10-day and a 4-day
+window from the same code.
+
+**D33 - daily summaries are revisable records, and revisions are visible.**
+A summary is upserted; a new value REPLACES the old one rather than adding to
+it. The superseded figure is kept in `previous_total_seconds` and
+`revision_count` is bumped, so "this number moved" is observable instead of
+silent. Breakdown rows for a revised day are deleted and rewritten, because a
+language that stopped appearing would otherwise linger and over-sum its
+dimension. `is_finalized` is false exactly while the day is still inside the
+re-fetch overlap - claiming finality earlier would be a promise the adapter
+does not keep.
+
+**D34 - stored days outlive the provider's window.** Requirement 2, and the
+reason `/wakatime/stats` computes from this database rather than from WakaTime:
+once a day is stored it is never deleted, so coverage keeps growing past the
+window the provider still serves. `lifetime` is kept alongside purely to
+cross-check against the provider's own total.
+
+**D35 - a zero day is stored; an absent day is unknown.** `total_seconds: 0`
+is a measurement and gets a row. No row means no measurement. `/wakatime/daily`
+states `absentDatesAreUnknownNotZero: true`, zero days are counted separately
+from days with activity, and `/wakatime/stats` returns `null` rather than 0 for
+every stored figure when nothing has been synced.
+
+**D36 - project names are the restricted dimension.** Durations are not
+sensitive; the names attached to them are, because a project name routinely
+identifies a client, an employer or an unreleased product.
+`/wakatime/projects` requires `read:wakatime:projects` and `/stats` withholds
+project names without it, carrying an explicit `withheldReason` - the same
+treatment GitHub private repository metadata gets. Machine names and
+dependencies are not collected at all, and neither is the account email.
+
+### Review of two Phase 4.2 decisions
+
+**D37 - contest ratings are DECIMAL(10,3), not Int.** Phase 4.2 kept LeetCode's
+fractional ratings in `provider_metadata.ratingExact` because the shared column
+was an integer. That made a rating a second-class value: every analytics query
+would have had to reach into JSONB, and two copies of one number can drift.
+The columns are now `DECIMAL(10,3)`, the migration promotes every stored
+`ratingExact` into `new_rating` and then deletes the JSONB copy, so a rating
+lives in exactly one place. Verified on real data: LeetCode's
+1448.625/1486.357/1456/1478.888/1435.121 are exact, and Codeforces' integers
+(`0->377 (377)`, `377->632 (255)`, ...) survived the widening unchanged.
+`old_rating` and `rating_change` stay null for LeetCode, which does not report
+them - differencing adjacent history entries would be wrong whenever a
+non-attended contest sits between two of them.
+
+**D38 - enablement intent is recorded, not inferred.** Phase 4.2 used
+`lastSuccessfulSyncAt === null` as a proxy for "never really configured". That
+is unreliable in both directions: it also matches a correctly configured
+provider whose first sync has not run or has only ever failed, so a deliberate
+disable would be silently undone; and it stops matching as soon as a provider
+the owner later disables has one successful sync behind it. Two explicit
+columns replace the proxy - `configured_at` (first time credentials were seen,
+never cleared) and `disabled_by_owner_at` (set only by an explicit decision) -
+and `resolveEnablement()` derives a four-way state from them:
+
+| State | Meaning | Response |
+|---|---|---|
+| `ENABLED` | configured and running | - |
+| `DISABLED_BY_OWNER` | a deliberate decision | nothing undoes it, re-seeds included |
+| `CONFIGURATION_REMOVED` | was configured, is not now | data already synced stays real and served (D23) |
+| `NEVER_CONFIGURED` | no credentials ever seen | nothing is wrong; add them and re-seed |
+
+`/integrations` reports `state`, `stateReason` and `schedulable` alongside the
+old boolean. An explicit disable now blocks even a MANUAL sync unless
+`--force` is passed, because it records a decision rather than a default.
+`bun run integration:disable -- --provider <name>` is how the decision is made
+- a script rather than an HTTP endpoint, because the API is read-only by design
+and one local administrative action does not justify a write surface.
+
+The same bug had a third instance, found while verifying: the seed treated
+`WAKATIME_API_KEY` as configuration, so it reported
+`WAKATIME enabled=true configured=true` for a provider whose adapter could not
+register. It now checks `WAKATIME_OAUTH_TOKEN`.

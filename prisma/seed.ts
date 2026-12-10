@@ -71,11 +71,17 @@ const providerSeeds: readonly ProviderSeed[] = [
     externalUsername: undefined,
     displayLabel: "WakaTime",
     syncIntervalMinutes: 360,
-    configured: env.WAKATIME_API_KEY !== undefined,
+    // The OAuth token, NOT the plugin API key: the REST API refuses API keys
+    // outright (F30), so their presence is not configuration. Marking this
+    // provider configured from the API key is what made the seed report
+    // enabled=true for a provider whose adapter would not even register.
+    configured: env.WAKATIME_OAUTH_TOKEN !== undefined,
     settings: {
-      // Agreed in Phase 1 (R3): free plan, so deep backfill is not expected.
+      // Phase 1 (R3) assumed the free plan means a shallow backfill. The
+      // adapter no longer assumes a window at all - it measures one and
+      // records what it found (requirement 1).
       plan: "free",
-      deepBackfillExpected: false,
+      retentionWindowMeasuredNotAssumed: true,
     },
   },
 ];
@@ -96,23 +102,25 @@ async function main(): Promise<void> {
     // A provider whose credentials have just appeared needs enabling, or the
     // scheduler never picks it up and the row sits at enabled=false for ever.
     // But "enabled" is also an owner preference, and a re-seed must not undo a
-    // deliberate shut-off. `lastSuccessfulSyncAt` separates the two cases: a
-    // provider that has never synced successfully was never working, so a
-    // disabled row is "not configured yet" rather than "turned off". Once it
-    // has synced, the stored preference wins.
+    // deliberate shut-off.
     //
-    // (Residual case: configuring a provider and disabling it BEFORE its first
-    // successful sync is undone by a re-seed. Recoverable in one request, and
-    // the alternative - a provider silently never syncing - is worse.)
+    // `disabled_by_owner_at` is what separates the two, and it is the whole
+    // point of the column. Phase 4.2 used `lastSuccessfulSyncAt === null` as a
+    // proxy for "never really configured", which is unreliable in both
+    // directions: it also matches a correctly configured provider whose first
+    // sync has not run yet or has only ever failed (so a deliberate disable
+    // would be silently undone), and it stops matching the moment a provider
+    // the owner later disables has one successful sync behind it. An explicit
+    // timestamp records the DECISION instead of guessing at it from history.
     const existing = await prisma.integration.findUnique({
       where: { provider: seed.provider },
-      select: { enabled: true, lastSuccessfulSyncAt: true },
+      select: { enabled: true, configuredAt: true, disabledByOwnerAt: true },
     });
     const adoptAsNewlyConfigured =
       seed.configured &&
       existing !== null &&
       !existing.enabled &&
-      existing.lastSuccessfulSyncAt === null;
+      existing.disabledByOwnerAt === null;
 
     const integration = await prisma.integration.upsert({
       where: { provider: seed.provider },
@@ -129,6 +137,14 @@ async function main(): Promise<void> {
         externalUsername: seed.externalUsername ?? null,
         ...(seed.configured ? {} : { enabled: false }),
         ...(adoptAsNewlyConfigured ? { enabled: true } : {}),
+        // Stamped once, the first time credentials are seen. Never cleared
+        // when they go away: that is exactly how CONFIGURATION_REMOVED stays
+        // distinguishable from NEVER_CONFIGURED, so a provider whose key was
+        // rotated out keeps serving what it already synced instead of
+        // reporting NOT_CONFIGURED and discarding real data (D23).
+        ...(seed.configured && existing?.configuredAt == null
+          ? { configuredAt: new Date() }
+          : {}),
         displayLabel: seed.displayLabel,
         settings: seed.settings,
       },
@@ -137,6 +153,7 @@ async function main(): Promise<void> {
         // Enabled only when credentials are actually present; an enabled
         // integration with no credentials would just fail on a schedule.
         enabled: seed.configured,
+        ...(seed.configured ? { configuredAt: new Date() } : {}),
         ...(seed.externalUsername !== undefined
           ? { externalUsername: seed.externalUsername }
           : {}),

@@ -24,7 +24,9 @@
     "db:verify": "bun run scripts/verify-migration.ts",
     "db:test:setup": "bun run scripts/test-db-setup.ts",
     "key:create": "bun run scripts/create-api-key.ts",
-    "sync:now": "bun run scripts/sync-now.ts"
+    "sync:now": "bun run scripts/sync-now.ts",
+    "integration:enable": "bun run scripts/integration-toggle.ts --enable",
+    "integration:disable": "bun run scripts/integration-toggle.ts --disable"
   },
   "dependencies": {
     "@hono/swagger-ui": "0.6.3",

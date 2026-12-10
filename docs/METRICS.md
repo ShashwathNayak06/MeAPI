@@ -257,6 +257,85 @@ by the range total. Distinct from `github.languages.share`, which is weighted by
 bytes committed rather than time spent — the two legitimately disagree and both
 are reported.
 
+### The five breakdown dimensions are NOT additive
+`LANGUAGE`, `PROJECT`, `EDITOR`, `OPERATING_SYSTEM` and `CATEGORY` are five
+different **decompositions of the same seconds**, verified against the live
+payload shape (F32). One hour of TypeScript, in VS Code, on Windows, in project
+`meapi`, under category `Coding` appears once in *each* list.
+
+|  | Correct | Wrong |
+|---|---|---|
+| Day total | `grand_total.total_seconds` | sum of any breakdown array |
+| Share | `entry.seconds / grandTotal` | `entry.seconds / dimensionSum` |
+| Combining dimensions | never | `languages + editors` (2x the real time) |
+
+Each dimension sums to the grand total on its own, so summing all five reports
+**five times** the real figure. `coding.seconds` is always taken from
+`coding_day_summaries.total_seconds`, never derived from `coding_breakdowns`,
+and every breakdown response carries `dimensionsAreAdditive: false`.
+
+### `coding.seconds` is not a productivity metric
+Stated here because it is the single most common misreading of this number.
+Coding duration is **time an editor reported activity**. Thinking, reading,
+reviewing, pairing, debugging on paper and designing away from the keyboard all
+register as zero, and a long heartbeat total can equally mean deep work or a
+morning of fighting a flaky test. Nothing in this API presents it as output,
+effort or productivity, and `/wakatime/stats` says so in the payload itself
+(`notAProductivityMetric`).
+
+### Zero coding time vs no data
+The distinction is load-bearing (requirement 4):
+
+| State | Representation |
+|---|---|
+| Measured zero | a `coding_day_summaries` row with `total_seconds = 0` |
+| Not measured | **no row** for that date |
+| Never synced | no rows at all; `/wakatime/stats.stored.*` is `null`, not `0` |
+| Outside the plan window | a `PLAN_RESTRICTED` coverage gap for the range |
+
+A zero day is stored deliberately and produces no activity event — projecting
+one would put an "activity" entry on a day with no activity. `/wakatime/daily`
+returns `absentDatesAreUnknownNotZero: true` and counts zero days separately
+from days with activity.
+
+### Daily summaries are revisable
+A WakaTime day is not an append-only fact. Today's total grows all day, and
+earlier days gain time when a machine reconnects and uploads late heartbeats.
+So a summary is **replaced** by a later value rather than added to, and the
+replacement is recorded: `previous_total_seconds` keeps the superseded figure
+and `revision_count` counts the rewrites. `is_finalized` is false exactly while
+a day is still inside `WAKATIME_OVERLAP_DAYS`, which is precisely the window
+this adapter keeps re-reading — claiming finality earlier would be a promise it
+does not keep.
+
+Durations are stored as **integer seconds and nothing else**. `hours`,
+`minutes` and `text` are computed at the HTTP edge by `humanizeSeconds()`;
+no stored value is ever an hour count.
+
+### WakaTime historical coverage is measured, not assumed
+`wakatime.all_time.seconds` and `wakatime.all_time.daily_average_seconds` are
+the provider's own lifetime figures, snapshotted daily, and are kept only to
+cross-check against what this database holds. They can arrive flagged
+`PROVIDER_STILL_COMPUTING`: on the free plan WakaTime recomputes long ranges on
+first request (F34).
+
+How far back summaries can actually be read is a property of the plan, so the
+backfill **measures** it rather than hardcoding a retention period — it walks
+backwards until the provider refuses (402) or returns nothing, then records the
+boundary it found as a `PLAN_RESTRICTED` limitation naming the date and day
+count. Days stored before the window closed are never deleted, so this
+database's coverage keeps growing past the window the provider still serves
+(requirement 2); that is why `/wakatime/stats` computes from stored days rather
+than from WakaTime.
+
+### WakaTime project names are restricted
+Durations are not sensitive; the names attached to them are. A project name
+routinely identifies a client, an employer or an unreleased product, so
+`/wakatime/projects` requires the narrower `read:wakatime:projects` scope and
+`/wakatime/stats` withholds project names without it, with an explicit
+`projectsWithheldReason`. Machine names, dependencies and the account email are
+not collected at all.
+
 ---
 
 ## Streaks and activity

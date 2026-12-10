@@ -138,7 +138,25 @@ export const ProfileSchema = z
 export const IntegrationSchema = z
   .object({
     provider: ProviderSchema,
-    enabled: z.boolean(),
+    enabled: z.boolean().openapi({
+      description:
+        "The effective switch the scheduler reads. Prefer `state`: a false " +
+        "here has four different causes needing four different responses.",
+    }),
+    state: z
+      .enum(["ENABLED", "DISABLED_BY_OWNER", "CONFIGURATION_REMOVED", "NEVER_CONFIGURED"])
+      .openapi({
+        description:
+          "Why this provider is or is not syncing. NEVER_CONFIGURED means no " +
+          "credentials have been seen and nothing is wrong. " +
+          "CONFIGURATION_REMOVED means it was configured and is not now - the " +
+          "data it already synced is still real and still served. " +
+          "DISABLED_BY_OWNER is a deliberate decision that no re-seed undoes.",
+      }),
+    stateReason: z.string().nullable(),
+    schedulable: z.boolean().openapi({
+      description: "Whether the scheduler will run this provider.",
+    }),
     configured: z.boolean().openapi({
       description: "Whether credentials/handle are present in the environment.",
     }),

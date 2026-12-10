@@ -8,14 +8,20 @@
 import type { Env } from "../config/env.ts";
 import type { PrismaClient } from "../db/client.ts";
 import type { Logger } from "../lib/logger.ts";
-import type { LocalDate } from "../lib/time.ts";
+import { addLocalDays, type LocalDate } from "../lib/time.ts";
 import { GitHubClient } from "./github/client.ts";
 import { CodeforcesClient } from "./codeforces/client.ts";
 import { checkCodeforcesConfig, createCodeforcesProvider } from "./codeforces/provider.ts";
 import { checkGitHubConfig, createGitHubProvider } from "./github/provider.ts";
 import { LeetCodeClient } from "./leetcode/client.ts";
 import { checkLeetCodeConfig, createLeetCodeProvider } from "./leetcode/provider.ts";
-import { recordLimitation, recordObservationWindowGap } from "../sync/coverage.ts";
+import { WakaTimeClient } from "./wakatime/client.ts";
+import { checkWakaTimeConfig, createWakaTimeProvider } from "./wakatime/provider.ts";
+import {
+  recordCoverageGap,
+  recordLimitation,
+  recordObservationWindowGap,
+} from "../sync/coverage.ts";
 import { clearRegistryForTesting, registerProvider } from "./registry.ts";
 
 export interface BootstrapOptions {
@@ -31,6 +37,7 @@ export function registerProviders(options: BootstrapOptions): void {
   registerGitHub(options);
   registerCodeforces(options);
   registerLeetCode(options);
+  registerWakaTime(options);
 }
 
 /**
@@ -219,6 +226,82 @@ function registerLeetCode(options: BootstrapOptions): void {
   );
 
   logger.info("leetcode provider registered", { username: env.LEETCODE_USERNAME });
+}
+
+function registerWakaTime(options: BootstrapOptions): void {
+  const { env, prisma, logger } = options;
+
+  const config = checkWakaTimeConfig(env as unknown as Record<string, string | undefined>);
+  if (!config.configured) {
+    // The reason matters here more than for the other providers: the common
+    // failure is a plugin API key where a personal OAuth token is needed, and
+    // that reads as "broken credential" unless it is named.
+    logger.info("wakatime provider not registered", {
+      missing: config.missing,
+      reason: config.reason,
+    });
+    return;
+  }
+
+  const client = new WakaTimeClient({
+    token: env.WAKATIME_OAUTH_TOKEN as string,
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  });
+
+  registerProvider(
+    createWakaTimeProvider({
+      client,
+      timeZone: env.APP_TIMEZONE,
+      overlapDays: env.WAKATIME_OVERLAP_DAYS,
+      chunkDays: env.WAKATIME_SUMMARY_CHUNK_DAYS,
+
+      // Learned from `all_time`, so the backfill never walks back past the
+      // account's own first day and call it a retention wall.
+      readAccountEarliest: async () => {
+        const row = await prisma.integration.findUnique({
+          where: { provider: "WAKATIME" },
+          select: { settings: true },
+        });
+        const settings = (row?.settings ?? {}) as Record<string, unknown>;
+        const value = settings["accountEarliestDate"];
+        return typeof value === "string" ? (value as LocalDate) : null;
+      },
+
+      onRetentionBoundary: async ({ earliestServed, accountEarliest, measuredWindowDays }) => {
+        // Only a real gap if the account HAS data we cannot reach. Without an
+        // account start date there is nothing to claim is missing, and
+        // inventing an unbounded gap would be worse than saying nothing.
+        if (accountEarliest === null) return;
+        if (accountEarliest >= earliestServed) return;
+        await recordCoverageGap(prisma, "WAKATIME", "daily_summaries", {
+          startDate: accountEarliest,
+          endDate: addLocalDays(earliestServed, -1),
+          reason: "PLAN_RESTRICTED",
+          detail:
+            `The account has activity from ${accountEarliest}, but this plan ` +
+            `served daily summaries only back to ${earliestServed} ` +
+            `(${measuredWindowDays} day window, measured on this account). ` +
+            `Days stored before the window closed remain stored permanently; ` +
+            `this range was never readable by this integration.`,
+        }).catch((error: unknown) => {
+          logger.debug("could not record wakatime retention gap", { error });
+        });
+      },
+
+      onLimitation: async (capability, limitation) => {
+        await recordLimitation(prisma, "WAKATIME", capability, limitation).catch(
+          (error: unknown) => {
+            logger.debug("could not record coverage limitation", { capability, error });
+          },
+        );
+      },
+    }),
+  );
+
+  logger.info("wakatime provider registered", {
+    overlapDays: env.WAKATIME_OVERLAP_DAYS,
+    chunkDays: env.WAKATIME_SUMMARY_CHUNK_DAYS,
+  });
 }
 
 /** Test helper: clears the module-level registry between suites. */

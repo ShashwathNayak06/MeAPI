@@ -237,6 +237,18 @@ export class SyncEngine {
       });
       return this.skipped(providerKey, "NOT_CONFIGURED", startedAt, request.jobId, request.mode, request.trigger);
     }
+    // An EXPLICIT owner disable is honoured whatever the trigger: it records a
+    // decision, and a manual run should not quietly override it. `--force` is
+    // the documented way to say "yes, I mean it this time".
+    if (integration?.disabledByOwnerAt != null && request.force !== true) {
+      logger.warn("sync skipped: disabled by the owner", {
+        provider: providerKey,
+        disabledAt: integration.disabledByOwnerAt.toISOString(),
+      });
+      return this.skipped(providerKey, "DISABLED", startedAt, request.jobId, request.mode, request.trigger);
+    }
+    // A merely un-adopted row (configured, never switched on) still only blocks
+    // the scheduler - a manual run is how you try a provider out.
     if (integration !== null && !integration.enabled && request.trigger === "SCHEDULED") {
       return this.skipped(providerKey, "DISABLED", startedAt, request.jobId, request.mode, request.trigger);
     }

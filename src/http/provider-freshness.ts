@@ -46,7 +46,9 @@ function isConfigured(deps: AppDeps, provider: Provider): boolean {
     case "LEETCODE":
       return deps.env.LEETCODE_USERNAME !== undefined;
     case "WAKATIME":
-      return deps.env.WAKATIME_API_KEY !== undefined;
+      // The OAuth token, not the plugin API key: the REST API rejects the
+      // latter outright (F30), so its presence is not configuration.
+      return deps.env.WAKATIME_OAUTH_TOKEN !== undefined;
     default:
       return false;
   }

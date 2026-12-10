@@ -560,14 +560,9 @@ export function leetcodeRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
             contests: participations.map((row) => ({
               title: row.contest.name,
               date: dbDateToLocalDate(row.localDate),
-              // The exact fractional rating when we have it; the rounded
-              // column value is the fallback for rows synced before it was
-              // preserved, and for providers whose ratings are integers.
-              rating:
-                typeof (row.providerMetadata as { ratingExact?: unknown } | null)
-                  ?.ratingExact === "number"
-                  ? ((row.providerMetadata as { ratingExact: number }).ratingExact)
-                  : row.newRating,
+              // DECIMAL(10,3) in the database; Number() renders it as a JSON
+              // number rather than Prisma's Decimal wrapper object.
+              rating: row.newRating === null ? null : Number(row.newRating),
               rank: row.rank,
               problemsSolved: row.problemsSolved,
               totalProblems: row.totalProblems,
