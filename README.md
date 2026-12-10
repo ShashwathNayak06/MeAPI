@@ -391,8 +391,53 @@ exact versions; keep them that way.
 | 2 | App skeleton, DB, auth, health, docs | **done** |
 | 3 | GitHub integration + sync engine | **done** |
 | 4 | Codeforces, LeetCode, WakaTime adapters + scheduler | **done** |
-| 5 | Unified activity projections + analytics | |
-| 6 | Docker image, CI, security review, deployment docs | |
+| 5 | Unified activity + personal analytics | **done** (MVP scope) |
+| 6 | Docker image, CI, security review, deployment docs | next |
+
+Phase 5 was scoped to the MVP: a unified timeline, heatmap, streaks, a
+consolidated summary, and period trends and comparisons. Advanced domain
+analytics, automated reports, large-scale benchmarking and the timezone
+projection rebuild are in **[docs/BACKLOG.md](docs/BACKLOG.md)** with their
+design decisions already written down.
+
+### Analytics endpoints
+
+| Endpoint | What it answers |
+|---|---|
+| `GET /activity` | cross-provider feed, keyset-paginated, deterministic order |
+| `GET /activity/timeline` | the same rows grouped by local day |
+| `GET /activity/today` `/weekly` `/monthly` | the current period, always flagged partial |
+| `GET /activity/heatmap` | per-day measures with **separate units** and per-day coverage |
+| `GET /analytics/streaks` | current and longest, with explicit uncertainty |
+| `GET /summary`, `GET /analytics/overview` | consolidated personal summary |
+| `GET /analytics/trends` | daily, weekly or monthly buckets |
+| `GET /analytics/comparison` | this period against the previous comparable one |
+
+Three rules run through all of them:
+
+**Units are never combined.** `3 commits + 7200 seconds` is 7208 of nothing.
+There is no activity score and no productivity score; the only cross-provider
+aggregate is a count of active days, which is unit-free.
+
+**A missing record is never a zero.** Every day reports `OBSERVED`,
+`VERIFIED_ZERO`, `PARTIAL`, `UNKNOWN` or `FUTURE`, and the five partition the
+requested range exactly. "We did not look", "you did nothing" and "that day
+has not happened" are three different answers.
+
+**Authorization happens before aggregation.** Visibility is resolved from the
+key's scopes and becomes part of the SQL `WHERE` clause of every aggregate, so
+a total is "the total of what you may see" rather than "everything, of which
+you may see some". Two keys with different scopes legitimately report different
+totals, and the difference is not derivable from either.
+
+### Changing APP_TIMEZONE
+
+**The server refuses to start** if `APP_TIMEZONE` differs from the timezone
+your stored projections were built with. Every `local_date` is derived at write
+time, so changing the zone without rebuilding would leave old and new rows
+describing different 24-hour windows under the same dates. The rebuild is in
+the backlog; until then the refusal is deliberate — it is recoverable in one
+line, and a corrupted projection is not recoverable at all.
 
 Phase 4 did Codeforces first: it is the only fully documented, stable,
 auth-free API of the four, which made it the best shakedown for the adapter

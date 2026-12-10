@@ -19,6 +19,7 @@ import {
   bucketSeries,
   compareBuckets,
   previousComparablePeriod,
+  toBucket,
   type Granularity,
 } from "../../analytics/trends.ts";
 import { queryTimeline } from "../../analytics/timeline.ts";
@@ -99,14 +100,40 @@ const StreakSchema = z.object({
   absenceCaveats: z.array(z.string()),
 });
 
+const MeasureCoverageSchema = z.object({
+  elapsedDays: z.number().int(),
+  citableDays: z.number().int(),
+  uncitableDays: z.number().int(),
+  complete: z.boolean(),
+});
+
 const ChangeSchema = z.object({
   key: z.string(),
   unit: z.string(),
-  current: z.number(),
+  current: z.number().openapi({
+    description:
+      "Observed sum for the current period. A lower bound when coverage is incomplete.",
+  }),
   previous: z.number(),
-  absolute: z.number(),
-  percentage: z.number().nullable(),
-  kind: z.string(),
+  observedDelta: z.number().openapi({
+    description:
+      "Difference between what was OBSERVED in each period. Always present, and a "
+      + "difference of two lower bounds when coverage is partial.",
+  }),
+  exactDelta: z.number().nullable().openapi({
+    description:
+      "The change in the real quantity. Non-null only when BOTH periods are "
+      + "exhaustively covered for THIS metric.",
+  }),
+  percentage: z.number().nullable().openapi({
+    description: "Derived from exactDelta alone, and null for a zero baseline.",
+  }),
+  kind: z.enum([
+    "EXACT",
+    "EXACT_UNDEFINED_PERCENTAGE",
+    "OBSERVED_ONLY_INCOMPLETE_COVERAGE",
+  ]),
+  coverage: z.object({ current: MeasureCoverageSchema, previous: MeasureCoverageSchema }),
   note: z.string().nullable(),
 });
 
@@ -115,6 +142,11 @@ const BucketSchema = z.object({
   from: z.string(),
   to: z.string(),
   measures: z.record(z.string(), z.number()),
+  coverage: z.record(z.string(), MeasureCoverageSchema).openapi({
+    description:
+      "Per-METRIC completeness over this bucket's elapsed days. One metric being "
+      + "incomplete says nothing about the others.",
+  }),
   activeDays: z.number().int(),
   unknownDays: z.number().int(),
   verifiedZeroDays: z.number().int(),
@@ -647,20 +679,23 @@ export function analyticsRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
       tags: ["Analytics"],
       summary: "This period against the previous comparable one",
       description:
-        "Four kinds of change are distinguished rather than collapsed into " +
-        "one number:\n\n" +
-        "- `EXACT` - both periods fully covered and the baseline non-zero.\n" +
-        "- `UNDEFINED_ZERO_BASELINE` - the baseline is 0, so percentage " +
-        "growth is undefined. Not infinite, not +100%. `percentage` is null " +
-        "and the absolute change is the real answer.\n" +
-        "- `LOWER_BOUND_UNKNOWN_COVERAGE` - a period contains days no source " +
-        "can speak for, so the figures are lower bounds and their difference " +
-        "is not a measured change. A percentage there would be false " +
-        "precision.\n\n" +
-        "When the current period is incomplete the previous one is truncated " +
-        "to the same number of ELAPSED days, so 10 days of December are " +
-        "compared with 10 days of November rather than with all 30. The full " +
-        "previous bounds are reported alongside.",
+        "**Two deltas, not one.** `observedDelta` is the difference between " +
+        "what was OBSERVED in each period and is always present. `exactDelta` " +
+        "is the change in the real quantity and is non-null only when both " +
+        "periods are exhaustively covered FOR THAT METRIC. `percentage` " +
+        "derives from `exactDelta` alone.\n\n" +
+        "**Completeness is assessed per metric.** LeetCode's 20-entry window " +
+        "can never prove absence, but that says nothing about GitHub commits " +
+        "over a fully swept window - so one response can carry EXACT changes " +
+        "alongside observed-only ones, each with its own coverage day counts.\n\n" +
+        "Kinds: `EXACT` (covered, baseline non-zero), " +
+        "`EXACT_UNDEFINED_PERCENTAGE` (covered, baseline 0 - the delta is " +
+        "exact, only the ratio is undefined; 0 to 5 is neither +500% nor " +
+        "infinite), and `OBSERVED_ONLY_INCOMPLETE_COVERAGE`.\n\n" +
+        "While the current period is still running the previous one is " +
+        "truncated to the same number of ELAPSED days, so 10 days of December " +
+        "meet 10 days of November rather than all 30. A completed period is " +
+        "never truncated.",
       security: [{ bearerAuth: [] }],
       middleware: [requireAnyProviderScope()] as const,
       request: {
@@ -696,6 +731,7 @@ export function analyticsRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
                   changes: z.array(ChangeSchema),
                   activeDays: ChangeSchema,
                   comparisonNote: z.string(),
+                  deltaSemantics: z.string(),
                   visibility: VisibilitySchema,
                 }),
               ),
@@ -752,53 +788,27 @@ export function analyticsRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
       // One series spanning both periods, so this is two bucket filters over a
       // single scan rather than two round trips.
       const built = await series(visibility, previous.from, current.to);
-      const inRange = (
-        from: LocalDate,
-        to: LocalDate,
-      ): typeof built.days => built.days.filter(
-        (day) => diffLocalDays(from, day.date) >= 0 && diffLocalDays(day.date, to) >= 0,
-      ) as typeof built.days;
-
-      const asBucket = (
-        label: string,
-        from: LocalDate,
-        to: LocalDate,
-      ): ReturnType<typeof bucketSeries>[number] => {
-        const days = inRange(from, to);
-        const measures: Record<string, number> = {};
-        for (const measure of built.measures) measures[measure.key] = 0;
-        let activeDays = 0;
-        let unknownDays = 0;
-        let verifiedZeroDays = 0;
-        let futureDays = 0;
-        for (const day of days) {
-          for (const measure of built.measures) {
-            measures[measure.key] =
-              (measures[measure.key] ?? 0) + (day.measures[measure.key] ?? 0);
-          }
-          if (day.state === "ACTIVE") activeDays += 1;
-          else if (day.state === "UNKNOWN") unknownDays += 1;
-          else if (day.state === "INACTIVE") verifiedZeroDays += 1;
-          else futureDays += 1;
-        }
-        return {
-          label,
-          from,
-          to,
-          measures,
-          activeDays,
-          unknownDays,
-          verifiedZeroDays,
-          futureDays,
-          hasUnknownCoverage: unknownDays > 0,
-          isPartial: futureDays > 0,
-        };
-      };
+      const inRange = (from: LocalDate, to: LocalDate) =>
+        built.days.filter(
+          (day) => diffLocalDays(from, day.date) >= 0 && diffLocalDays(day.date, to) >= 0,
+        );
 
       const result = compareBuckets(
-        { measures: built.measures, today: date },
-        [asBucket(current.label, current.from, current.to)],
-        [asBucket(`${previous.from}..${previous.to}`, previous.from, previous.to)],
+        { measures: built.measures },
+        toBucket(
+          current.label,
+          current.from,
+          current.to,
+          inRange(current.from, current.to),
+          built.measures,
+        ),
+        toBucket(
+          `${previous.from}..${previous.to}`,
+          previous.from,
+          previous.to,
+          inRange(previous.from, previous.to),
+          built.measures,
+        ),
         {
           current: {
             ...current,

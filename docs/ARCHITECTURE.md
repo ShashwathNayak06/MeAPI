@@ -1514,3 +1514,119 @@ and no comparison. The GitHub calendar total is withheld entirely without
 `read:github:private`, because it INCLUDES private activity GitHub will not
 itemise and would therefore leak by comparison; `repositories.private` is
 `null` rather than a count a key could subtract.
+
+---
+
+## 18. Phase 5 closure
+
+Phase 5 was scoped down to close the MVP. Milestones C and D were not built;
+their contents are in `docs/BACKLOG.md` with the design decisions already made
+written down, so each can be picked up cold.
+
+### D58 - two deltas, not one
+
+Milestone B returned a single `absolute` field and labelled the whole
+comparison a lower bound whenever coverage was incomplete. That conflated two
+genuinely different quantities, and the one that survived into the payload was
+the ambiguous one.
+
+| Field | Meaning | Availability |
+|---|---|---|
+| `observedDelta` | difference between what was OBSERVED in each period | always |
+| `exactDelta` | the change in the real quantity | only when BOTH periods are exhaustively covered for that metric |
+| `percentage` | derived from `exactDelta` alone | and null for a zero baseline |
+
+Reporting `observedDelta: +3` as "the change" invites reading it as "you did
+three more", when the honest statement is "three more were observed, and the
+unobserved parts of either period could move that either way".
+
+A zero baseline now yields `EXACT_UNDEFINED_PERCENTAGE`: the DELTA is exact
+when both periods are covered, and only the RATIO is undefined. Milestone B
+threw away the exact delta along with the percentage.
+
+### D59 - completeness is evaluated per metric
+
+The other half of the same bug, and the more damaging one. Milestone B computed
+a single `hasUnknownCoverage` flag across every measure, so LeetCode's
+permanent inability to prove absence - a property of a 20-entry window -
+suppressed the percentage on GitHub commits, Codeforces submissions and
+everything else. Every comparison on real data came back `LOWER_BOUND`:
+cautious in form, useless in substance, and it hid the metrics that genuinely
+were exact.
+
+Coverage is now assessed independently per measure over each period's ELAPSED
+days, and each change carries its own `coverage.current` / `coverage.previous`
+counts. Measured live on the real database:
+
+```
+/analytics/comparison?period=month   (current partial, 10 elapsed days)
+  github.commits              5 vs 2   exactDelta +3   +150%   EXACT        10/10
+  github.pull_requests        0 vs 0   exactDelta  0    null   EXACT_UNDEF  10/10
+  codeforces.submissions      0 vs 0   exactDelta  0    null   EXACT_UNDEF  10/10
+  leetcode.accepted_observed  1 vs 2   exactDelta null  null   OBSERVED_ONLY 1/10
+  wakatime.coding_seconds     0 vs 0   exactDelta null  null   OBSERVED_ONLY 3/10
+  activeDays                  3 vs 2   exactDelta null  null   OBSERVED_ONLY 3/10
+```
+
+Four metrics are exact and three are not, in one response, each for its own
+reason. Before this fix all nine read `LOWER_BOUND_UNKNOWN_COVERAGE`.
+
+`activeDays` is treated as a measure so it gets the same rules: a count of
+active days is citable only when every elapsed day could be classified, since
+an unknown day might have been active.
+
+### D60 - refuse a timezone change rather than corrupt projections
+
+The projection rebuild is deferred, so the guard stands in for it
+(`src/lib/projection-guard.ts`). The server and `sync:now` refuse to start when
+`APP_TIMEZONE` differs from `profiles.timezone` and any derived row exists; the
+error names both zones, the affected tables with row counts, and the way out.
+
+When nothing has been projected yet the new zone is adopted instead - there is
+nothing to corrupt, and refusing on an empty database would be obstruction.
+A failed guard never writes, so a second boot cannot succeed against
+half-changed state.
+
+The asymmetry is the argument: this failure is recoverable in one line, and a
+corrupted projection is silent and not recoverable at all.
+
+### Performance
+
+Seven samples per endpoint against the real database (~800 rows), warm-up
+discarded:
+
+| Endpoint | p50 | max | Payload |
+|---|---|---|---|
+| `/activity?limit=200` | 16 ms | 19 ms | 116 KB |
+| `/activity/heatmap?year=2026` | 27 ms | 33 ms | 216 KB |
+| `/activity/heatmap` 730 days (max) | 35 ms | 37 ms | 423 KB |
+| `/analytics/streaks` | 21 ms | 27 ms | 8 KB |
+| `/summary` | 34 ms | 39 ms | 10 KB |
+| `/analytics/trends` (30 daily) | 11 ms | 12 ms | 35 KB |
+| `/analytics/comparison?period=year` | 29 ms | 33 ms | 7 KB |
+| `/health` (framework baseline) | 4 ms | 6 ms | - |
+
+Day scaling is sub-linear: 365 days costs 27 ms and 730 days costs 35 ms, so
+the per-day work is dominated by the fixed query count rather than by the
+range. Nothing is accidentally quadratic. No caching layer was added, and none
+should be before a large-scale measurement exists (backlog item 5).
+
+The rate limiter was incidentally confirmed during this: the first run tripped
+`429` after 120 requests in a minute, which is the configured behaviour.
+
+### Final privacy audit
+
+Eight key shapes against eleven unified endpoints and six provider endpoints,
+checking four properties:
+
+| Property | Result |
+|---|---|
+| Scope gate - provider endpoints 403 without their scope; unified endpoints 403 with no provider scope at all | pass, 8/8 keys |
+| No leak - no private repository name, `nameWithOwner` or URL in any response a key is not entitled to | pass: 15 hits for the two entitled keys, **0** for the other six |
+| No subtraction channel - a scoped total equals the sum of that key's own visible parts | pass: heatmap total 40 = day sum 40 for `read:github`, 51 = 51 with private |
+| Self-describing - every analytics response states the row set it was computed over | pass, 0 endpoints missing `data.visibility` |
+
+`summary.repositories.private` is `null` rather than a count, and the GitHub
+calendar total is withheld entirely without `read:github:private` - it includes
+private activity GitHub will not itemise, so serving it would leak by
+comparison.

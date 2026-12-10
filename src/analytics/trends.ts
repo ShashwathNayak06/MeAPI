@@ -2,50 +2,94 @@
  * Period trends and previous-period comparison.
  *
  * ---------------------------------------------------------------------------
- * FOUR KINDS OF CHANGE, NOT ONE
+ * TWO DELTAS, NOT ONE
  * ---------------------------------------------------------------------------
- * A naive comparison returns one number and hides three different situations.
- * This module distinguishes them explicitly (requirement 4):
+ * Milestone B returned a single `absolute` field and labelled the whole
+ * comparison a lower bound when coverage was incomplete. That conflated two
+ * genuinely different quantities, and the field that survived was the
+ * ambiguous one:
  *
- *   absolute      - current minus previous. Always meaningful when both are
- *                   known.
- *   percentage    - (current - previous) / previous. Meaningful only when the
- *                   baseline is non-zero AND both periods are fully covered.
- *   UNDEFINED_ZERO_BASELINE - previous is 0. Growth from zero has no
- *                   percentage; 0 -> 5 is not "infinite growth" or "+500%",
- *                   it is a start. `percentage` is null and the reason says so.
- *   UNKNOWN_COVERAGE        - one period contains days nothing can speak for,
- *                   so the comparison is between a measurement and a lower
- *                   bound. Reporting a crisp percentage there would be a lie
- *                   with two decimal places.
+ *   observedDelta - the difference between what was OBSERVED in each period.
+ *                   Always computable, always true as far as it goes, and
+ *                   always a difference of two lower bounds when coverage is
+ *                   partial.
+ *   exactDelta    - the change in the real quantity. Only available when BOTH
+ *                   periods are exhaustively covered for that metric, because
+ *                   only then is each period's figure the whole figure.
+ *
+ * Reporting `observedDelta: +3` as "the change" invites reading it as "you did
+ * three more", when the honest statement is "three more were observed, and the
+ * unobserved parts of either period could move that either way". So both are
+ * returned, `exactDelta` is null when it cannot be known, and a percentage is
+ * derived only from `exactDelta`.
+ *
+ * ---------------------------------------------------------------------------
+ * COMPLETENESS IS EVALUATED PER METRIC
+ * ---------------------------------------------------------------------------
+ * This is the other half of the same bug. Milestone B computed one
+ * `hasUnknownCoverage` flag across every measure, so LeetCode's inability to
+ * prove absence - a permanent property of a 20-entry window - suppressed the
+ * percentage on GitHub commits, Codeforces submissions and everything else.
+ * Every comparison on real data came back LOWER_BOUND, which is useless
+ * precision-theatre in the opposite direction: technically cautious, factually
+ * unhelpful, and it hid the metrics that genuinely were exact.
+ *
+ * Coverage is now assessed independently for each measure over each period's
+ * ELAPSED days. GitHub commits across a fully swept window are EXACT even
+ * while `leetcode.accepted_observed` in the same response is not.
  *
  * ---------------------------------------------------------------------------
  * EQUIVALENT ELAPSED PERIODS
  * ---------------------------------------------------------------------------
  * Comparing 10 days of December against all 30 days of November reports a
- * collapse that did not happen. When the current period is incomplete, the
- * previous period is truncated to the SAME NUMBER OF ELAPSED DAYS, and the
- * response says it did so. The full-period figure is still reported alongside,
- * labelled, so nothing is hidden - but the comparison itself is like-for-like.
+ * collapse that did not happen. While the current period is still running the
+ * previous one is truncated to the SAME NUMBER OF ELAPSED DAYS, with the full
+ * bounds reported alongside. A COMPLETED period is never truncated, even when
+ * calendar lengths differ: November against October is 30 vs 31 by nature, and
+ * truncating there would silently drop 31 October.
  */
 import { addLocalDays, diffLocalDays, localDaysInclusive, type LocalDate } from "../lib/time.ts";
-import type { DaySeries } from "./day-series.ts";
+import type { DayRow, DaySeries } from "./day-series.ts";
+
+/**
+ * Whether a metric's figure for a period is the whole figure.
+ *
+ * `elapsedDays` excludes dates that have not happened: a partial current
+ * period is not "incompletely covered", it is incompletely ELAPSED, and those
+ * are different claims.
+ */
+export interface MeasureCoverage {
+  readonly elapsedDays: number;
+  /** Days whose value is a measurement: OBSERVED or VERIFIED_ZERO. */
+  readonly citableDays: number;
+  /** Days nothing can speak for, or that a non-exhaustive source saw. */
+  readonly uncitableDays: number;
+  /** True when every elapsed day is citable, so the sum is the real total. */
+  readonly complete: boolean;
+}
 
 export type ChangeKind =
+  /** Both periods exhaustively covered; `exactDelta` and `percentage` are real. */
   | "EXACT"
-  | "LOWER_BOUND_UNKNOWN_COVERAGE"
-  | "UNDEFINED_ZERO_BASELINE"
-  | "UNKNOWN";
+  /** Both covered, but the baseline is 0 so no percentage exists. */
+  | "EXACT_UNDEFINED_PERCENTAGE"
+  /** A period has uncitable days; only `observedDelta` is available. */
+  | "OBSERVED_ONLY_INCOMPLETE_COVERAGE";
 
 export interface MeasureChange {
   readonly key: string;
   readonly unit: string;
+  /** Observed sum for the current period. A lower bound when incomplete. */
   readonly current: number;
   readonly previous: number;
-  readonly absolute: number;
-  /** Null whenever a percentage would be undefined or misleading. */
+  /** Difference of the observed sums. Always present. */
+  readonly observedDelta: number;
+  /** The real change, or null when it cannot be known. */
+  readonly exactDelta: number | null;
+  /** Derived from `exactDelta` only, and null for a zero baseline. */
   readonly percentage: number | null;
   readonly kind: ChangeKind;
+  readonly coverage: { current: MeasureCoverage; previous: MeasureCoverage };
   readonly note: string | null;
 }
 
@@ -54,118 +98,177 @@ export interface PeriodBucket {
   readonly from: string;
   readonly to: string;
   readonly measures: Record<string, number>;
+  /** Per-measure completeness over this bucket's elapsed days. */
+  readonly coverage: Record<string, MeasureCoverage>;
   readonly activeDays: number;
   readonly unknownDays: number;
   readonly verifiedZeroDays: number;
   readonly futureDays: number;
-  /** True when some day in the bucket cannot be classified. */
+  /** True when ANY measure has an uncitable elapsed day. Per-metric detail
+   *  lives in `coverage`; this is only a quick screen. */
   readonly hasUnknownCoverage: boolean;
   readonly isPartial: boolean;
 }
 
 export type Granularity = "day" | "week" | "month";
 
+/** Citable means "this day's value for this measure is a measurement". */
+function isCitable(state: string | undefined): boolean {
+  return state === "OBSERVED" || state === "VERIFIED_ZERO";
+}
+
+/** Per-measure coverage for one set of days. */
+export function measureCoverage(
+  days: readonly DayRow[],
+  measureKey: string,
+): MeasureCoverage {
+  let elapsed = 0;
+  let citable = 0;
+  for (const day of days) {
+    const state = day.coverage[measureKey];
+    // A date that has not happened is excluded entirely - it is not a
+    // coverage failure.
+    if (state === "FUTURE") continue;
+    elapsed += 1;
+    if (isCitable(state)) citable += 1;
+  }
+  return {
+    elapsedDays: elapsed,
+    citableDays: citable,
+    uncitableDays: elapsed - citable,
+    // An empty period is vacuously complete: there is nothing uncounted.
+    complete: elapsed === citable,
+  };
+}
+
+/** Aggregates a day list into one bucket. */
+export function toBucket(
+  label: string,
+  from: LocalDate,
+  to: LocalDate,
+  days: readonly DayRow[],
+  measures: readonly { key: string }[],
+): PeriodBucket {
+  const sums: Record<string, number> = {};
+  const coverage: Record<string, MeasureCoverage> = {};
+  for (const measure of measures) {
+    sums[measure.key] = 0;
+    coverage[measure.key] = measureCoverage(days, measure.key);
+  }
+
+  let activeDays = 0;
+  let unknownDays = 0;
+  let verifiedZeroDays = 0;
+  let futureDays = 0;
+
+  for (const day of days) {
+    for (const measure of measures) {
+      sums[measure.key] = (sums[measure.key] ?? 0) + (day.measures[measure.key] ?? 0);
+    }
+    if (day.state === "ACTIVE") activeDays += 1;
+    else if (day.state === "UNKNOWN") unknownDays += 1;
+    else if (day.state === "INACTIVE") verifiedZeroDays += 1;
+    else futureDays += 1;
+  }
+
+  return {
+    label,
+    from,
+    to,
+    measures: sums,
+    coverage,
+    activeDays,
+    unknownDays,
+    verifiedZeroDays,
+    futureDays,
+    hasUnknownCoverage: measures.some((measure) => !(coverage[measure.key]?.complete ?? true)),
+    isPartial: futureDays > 0,
+  };
+}
+
 /**
  * Buckets a day series by day, ISO week or calendar month.
  *
- * Bucket labels are the bucket's first date for days and weeks, and YYYY-MM
- * for months, so a consumer can sort them lexicographically.
+ * Labels are the bucket's first date for days and weeks, and YYYY-MM for
+ * months, so a consumer can sort them lexicographically.
  */
 export function bucketSeries(
   series: DaySeries,
-  granularity: Granularity,
+  _granularity: Granularity,
   keyOf: (date: LocalDate) => { key: string; from: LocalDate; to: LocalDate },
 ): PeriodBucket[] {
-  const buckets = new Map<string, { from: LocalDate; to: LocalDate; days: typeof series.days }>();
+  const buckets = new Map<string, { from: LocalDate; to: LocalDate; days: DayRow[] }>();
   const order: string[] = [];
 
   for (const day of series.days) {
     const { key, from, to } = keyOf(day.date);
     let bucket = buckets.get(key);
     if (bucket === undefined) {
-      bucket = { from, to, days: [] as unknown as typeof series.days };
+      bucket = { from, to, days: [] };
       buckets.set(key, bucket);
       order.push(key);
     }
-    (bucket.days as unknown as Array<typeof day>).push(day);
+    bucket.days.push(day);
   }
 
   return order.map((key) => {
     const bucket = buckets.get(key);
-    const days = bucket?.days ?? [];
-    const measures: Record<string, number> = {};
-    for (const measure of series.measures) measures[measure.key] = 0;
-    let activeDays = 0;
-    let unknownDays = 0;
-    let verifiedZeroDays = 0;
-    let futureDays = 0;
-
-    for (const day of days) {
-      for (const measure of series.measures) {
-        measures[measure.key] = (measures[measure.key] ?? 0) + (day.measures[measure.key] ?? 0);
-      }
-      if (day.state === "ACTIVE") activeDays += 1;
-      else if (day.state === "UNKNOWN") unknownDays += 1;
-      else if (day.state === "INACTIVE") verifiedZeroDays += 1;
-      else futureDays += 1;
-    }
-
-    return {
-      label: key,
-      from: bucket?.from ?? series.from,
-      to: bucket?.to ?? series.to,
-      measures,
-      activeDays,
-      unknownDays,
-      verifiedZeroDays,
-      futureDays,
-      hasUnknownCoverage: unknownDays > 0,
-      // A bucket extending past today has not finished.
-      isPartial: futureDays > 0 || (bucket !== undefined && diffLocalDays(series.today, bucket.to) > 0),
-      ...(granularity === "day" ? {} : {}),
-    };
+    const built = toBucket(
+      key,
+      bucket?.from ?? series.from,
+      bucket?.to ?? series.to,
+      bucket?.days ?? [],
+      series.measures,
+    );
+    // A bucket whose end is past today has not finished, even if the series
+    // was cut short before reaching those dates.
+    const runsPastToday =
+      bucket !== undefined && diffLocalDays(series.today, bucket.to) > 0;
+    return runsPastToday ? { ...built, isPartial: true } : built;
   });
 }
 
-/** Sums one measure over a bucket list. */
-function sum(buckets: readonly PeriodBucket[], key: string): number {
-  return buckets.reduce((total, bucket) => total + (bucket.measures[key] ?? 0), 0);
-}
-
-function anyUnknown(buckets: readonly PeriodBucket[]): boolean {
-  return buckets.some((bucket) => bucket.hasUnknownCoverage);
-}
-
 /**
- * Compares two already-bucketed periods, measure by measure.
- *
- * `currentHasUnknown`/`previousHasUnknown` are passed rather than inferred so
- * a caller comparing single aggregates (not buckets) can use the same rules.
+ * Compares two buckets, measure by measure, with per-metric completeness.
  */
 export function compareMeasures(
   measures: readonly { key: string; unit: string }[],
-  current: Record<string, number>,
-  previous: Record<string, number>,
-  flags: { currentHasUnknown: boolean; previousHasUnknown: boolean },
+  current: PeriodBucket,
+  previous: PeriodBucket,
 ): MeasureChange[] {
   return measures.map((measure) => {
-    const now = current[measure.key] ?? 0;
-    const before = previous[measure.key] ?? 0;
-    const absolute = now - before;
+    const now = current.measures[measure.key] ?? 0;
+    const before = previous.measures[measure.key] ?? 0;
+    const observedDelta = now - before;
 
-    if (flags.currentHasUnknown || flags.previousHasUnknown) {
+    const currentCoverage =
+      current.coverage[measure.key] ??
+      { elapsedDays: 0, citableDays: 0, uncitableDays: 0, complete: false };
+    const previousCoverage =
+      previous.coverage[measure.key] ??
+      { elapsedDays: 0, citableDays: 0, uncitableDays: 0, complete: false };
+
+    const bothComplete = currentCoverage.complete && previousCoverage.complete;
+    const coverage = { current: currentCoverage, previous: previousCoverage };
+
+    if (!bothComplete) {
       return {
         key: measure.key,
         unit: measure.unit,
         current: now,
         previous: before,
-        absolute,
+        observedDelta,
+        exactDelta: null,
         percentage: null,
-        kind: "LOWER_BOUND_UNKNOWN_COVERAGE" as const,
+        kind: "OBSERVED_ONLY_INCOMPLETE_COVERAGE" as const,
+        coverage,
         note:
-          "One or both periods contain days no source can speak for, so these " +
-          "figures are lower bounds and their difference is not a measured " +
-          "change. A percentage here would be false precision.",
+          `Only the OBSERVED difference is available. ` +
+          `${currentCoverage.uncitableDays} of ${currentCoverage.elapsedDays} ` +
+          `elapsed day(s) in the current period and ` +
+          `${previousCoverage.uncitableDays} of ${previousCoverage.elapsedDays} ` +
+          `in the previous one cannot be cited for this metric, so each total ` +
+          `is a lower bound and their difference is not the real change.`,
       };
     }
 
@@ -175,14 +278,18 @@ export function compareMeasures(
         unit: measure.unit,
         current: now,
         previous: before,
-        absolute,
+        observedDelta,
+        // The DELTA is exact - both periods are fully covered. Only the ratio
+        // is undefined, and conflating the two was the Milestone B mistake.
+        exactDelta: observedDelta,
         percentage: null,
-        kind: "UNDEFINED_ZERO_BASELINE" as const,
+        kind: "EXACT_UNDEFINED_PERCENTAGE" as const,
+        coverage,
         note:
           now === 0
-            ? "Both periods are zero, so there is no change and no ratio."
-            : "The baseline is zero, so percentage growth is undefined - not " +
-              "infinite and not +100%. The absolute change is the real answer.",
+            ? "Both periods are fully covered and both are zero: no change, and no ratio."
+            : "The change is exact, but the baseline is zero so percentage " +
+              "growth is undefined - not infinite and not +100%. Use exactDelta.",
       };
     }
 
@@ -191,9 +298,11 @@ export function compareMeasures(
       unit: measure.unit,
       current: now,
       previous: before,
-      absolute,
-      percentage: Math.round((absolute / before) * 10000) / 100,
+      observedDelta,
+      exactDelta: observedDelta,
+      percentage: Math.round((observedDelta / before) * 10000) / 100,
       kind: "EXACT" as const,
+      coverage,
       note: null,
     };
   });
@@ -212,25 +321,19 @@ export interface ComparisonResult {
   readonly changes: MeasureChange[];
   readonly activeDays: MeasureChange;
   readonly comparisonNote: string;
+  readonly deltaSemantics: string;
 }
 
 /**
  * Builds the previous comparable period for a current one.
  *
- * When the current period is incomplete, the previous one is truncated to the
- * same number of ELAPSED days so the two are like-for-like, and the untruncated
- * bounds are reported beside it.
+ * Truncates only while the current period is still running; see the header.
  */
 export function previousComparablePeriod(
   current: { from: LocalDate; to: LocalDate },
   today: LocalDate,
   wholePrevious: { from: LocalDate; to: LocalDate },
 ): { from: LocalDate; to: LocalDate; truncated: boolean; elapsedDays: number } {
-  // Truncation applies only while the CURRENT period is still running.
-  //
-  // A completed November (30 days) compared against October (31) must NOT be
-  // truncated to 30: both periods are whole, and calendar months simply have
-  // different lengths. Truncating there would silently drop 31 October.
   const stillRunning = diffLocalDays(today, current.to) > 0;
   const effectiveEnd = stillRunning ? today : current.to;
   const elapsedDays = Math.max(0, localDaysInclusive(current.from, effectiveEnd));
@@ -250,10 +353,77 @@ export function previousComparablePeriod(
   };
 }
 
+/** Active days treated as a measure, so it gets the same honesty rules. */
+function activeDaysAsChange(
+  current: PeriodBucket,
+  previous: PeriodBucket,
+): MeasureChange {
+  const observedDelta = current.activeDays - previous.activeDays;
+  // An active-day count is citable only when every elapsed day in the period
+  // could be classified - otherwise an unknown day might have been active.
+  const currentCoverage: MeasureCoverage = {
+    elapsedDays: current.activeDays + current.verifiedZeroDays + current.unknownDays,
+    citableDays: current.activeDays + current.verifiedZeroDays,
+    uncitableDays: current.unknownDays,
+    complete: current.unknownDays === 0,
+  };
+  const previousCoverage: MeasureCoverage = {
+    elapsedDays: previous.activeDays + previous.verifiedZeroDays + previous.unknownDays,
+    citableDays: previous.activeDays + previous.verifiedZeroDays,
+    uncitableDays: previous.unknownDays,
+    complete: previous.unknownDays === 0,
+  };
+  const bothComplete = currentCoverage.complete && previousCoverage.complete;
+  const coverage = { current: currentCoverage, previous: previousCoverage };
+
+  if (!bothComplete) {
+    return {
+      key: "activeDays",
+      unit: "days",
+      current: current.activeDays,
+      previous: previous.activeDays,
+      observedDelta,
+      exactDelta: null,
+      percentage: null,
+      kind: "OBSERVED_ONLY_INCOMPLETE_COVERAGE",
+      coverage,
+      note:
+        "Some elapsed days cannot be classified, so each count is a floor: an " +
+        "unknown day might have been active.",
+    };
+  }
+  if (previous.activeDays === 0) {
+    return {
+      key: "activeDays",
+      unit: "days",
+      current: current.activeDays,
+      previous: previous.activeDays,
+      observedDelta,
+      exactDelta: observedDelta,
+      percentage: null,
+      kind: "EXACT_UNDEFINED_PERCENTAGE",
+      coverage,
+      note: "The change is exact; the baseline is zero so there is no ratio.",
+    };
+  }
+  return {
+    key: "activeDays",
+    unit: "days",
+    current: current.activeDays,
+    previous: previous.activeDays,
+    observedDelta,
+    exactDelta: observedDelta,
+    percentage: Math.round((observedDelta / previous.activeDays) * 10000) / 100,
+    kind: "EXACT",
+    coverage,
+    note: null,
+  };
+}
+
 export function compareBuckets(
-  series: { measures: readonly { key: string; unit: string }[]; today: LocalDate },
-  currentBuckets: readonly PeriodBucket[],
-  previousBuckets: readonly PeriodBucket[],
+  series: { measures: readonly { key: string; unit: string }[] },
+  current: PeriodBucket,
+  previous: PeriodBucket,
   periods: {
     current: { from: LocalDate; to: LocalDate; label: string; isPartial: boolean };
     previous: { from: LocalDate; to: LocalDate; label: string; truncated: boolean };
@@ -261,27 +431,6 @@ export function compareBuckets(
     elapsedDays: number;
   },
 ): ComparisonResult {
-  const currentTotals: Record<string, number> = {};
-  const previousTotals: Record<string, number> = {};
-  for (const measure of series.measures) {
-    currentTotals[measure.key] = sum(currentBuckets, measure.key);
-    previousTotals[measure.key] = sum(previousBuckets, measure.key);
-  }
-
-  const flags = {
-    currentHasUnknown: anyUnknown(currentBuckets),
-    previousHasUnknown: anyUnknown(previousBuckets),
-  };
-
-  const activeNow = currentBuckets.reduce((total, bucket) => total + bucket.activeDays, 0);
-  const activeBefore = previousBuckets.reduce((total, bucket) => total + bucket.activeDays, 0);
-  const [activeChange] = compareMeasures(
-    [{ key: "activeDays", unit: "days" }],
-    { activeDays: activeNow },
-    { activeDays: activeBefore },
-    flags,
-  );
-
   return {
     current: {
       from: periods.current.from,
@@ -297,23 +446,21 @@ export function compareBuckets(
       fullPeriod: periods.wholePrevious,
     },
     elapsedDays: periods.elapsedDays,
-    changes: compareMeasures(series.measures, currentTotals, previousTotals, flags),
-    activeDays:
-      activeChange ?? {
-        key: "activeDays",
-        unit: "days",
-        current: activeNow,
-        previous: activeBefore,
-        absolute: activeNow - activeBefore,
-        percentage: null,
-        kind: "UNKNOWN",
-        note: null,
-      },
+    changes: compareMeasures(series.measures, current, previous),
+    activeDays: activeDaysAsChange(current, previous),
     comparisonNote: periods.previous.truncated
       ? `The current period is incomplete (${periods.elapsedDays} elapsed ` +
         `day(s)), so the previous period was truncated to the same number of ` +
-        `days for a like-for-like comparison. Its full bounds are reported in ` +
+        `days for a like-for-like comparison. Its full bounds are in ` +
         `previous.fullPeriod.`
-      : "Both periods are the same length and are compared whole.",
+      : "Both periods are compared whole.",
+    deltaSemantics:
+      "`observedDelta` is the difference between what was OBSERVED in each " +
+      "period and is always present. `exactDelta` is the change in the real " +
+      "quantity and is non-null only when BOTH periods are exhaustively " +
+      "covered FOR THAT METRIC - coverage is assessed per metric, so GitHub " +
+      "commits can be exact in the same response where LeetCode's 20-entry " +
+      "window keeps its metric observed-only. `percentage` derives from " +
+      "`exactDelta` alone.",
   };
 }

@@ -18,7 +18,8 @@ import { createApp } from "../../src/app.ts";
 import { createPrismaClient } from "../../src/db/client.ts";
 import { createSilentLogger } from "../../src/lib/logger.ts";
 import { canEstablishAbsence } from "../../src/analytics/day-coverage.ts";
-import { compareMeasures, previousComparablePeriod } from "../../src/analytics/trends.ts";
+import { compareMeasures, previousComparablePeriod, toBucket } from "../../src/analytics/trends.ts";
+import type { DayRow } from "../../src/analytics/day-series.ts";
 import type { LocalDate } from "../../src/lib/time.ts";
 import { authHeaders, createTestKey, deleteTestKeys, loadTestEnv } from "../helpers/app.ts";
 import { assertTestDatabase } from "../helpers/database-guard.ts";
@@ -636,54 +637,154 @@ describe("period analytics", () => {
     expect(body.data.buckets[0].futureDays).toBe(3);
   });
 
-  test("a zero baseline gives a null percentage, not infinity", () => {
+  /** A day row carrying one measure's value and coverage state. */
+  function dayRow(
+    date: string,
+    value: number,
+    state: "OBSERVED" | "VERIFIED_ZERO" | "UNKNOWN" | "PARTIAL" | "FUTURE",
+    key = "github.commits",
+  ): DayRow {
+    return {
+      date: date as LocalDate,
+      measures: { [key]: value },
+      coverage: { [key]: state },
+      qualifyingActivity: value > 0,
+      state:
+        state === "FUTURE"
+          ? "FUTURE"
+          : value > 0
+            ? "ACTIVE"
+            : state === "VERIFIED_ZERO"
+              ? "INACTIVE"
+              : "UNKNOWN",
+      overallCoverage: state,
+    };
+  }
+
+  const COMMITS = [{ key: "github.commits", unit: "count" }];
+  const bucketOf = (rows: DayRow[]): ReturnType<typeof toBucket> =>
+    toBucket("b", rows[0]?.date ?? ("2026-12-01" as LocalDate), rows[rows.length - 1]?.date ?? ("2026-12-01" as LocalDate), rows, COMMITS);
+
+  test("a zero baseline gives an EXACT delta but no percentage", () => {
     const [change] = compareMeasures(
-      [{ key: "github.commits", unit: "count" }],
-      { "github.commits": 5 },
-      { "github.commits": 0 },
-      { currentHasUnknown: false, previousHasUnknown: false },
+      COMMITS,
+      bucketOf([dayRow("2026-12-02", 5, "OBSERVED")]),
+      bucketOf([dayRow("2026-12-01", 0, "VERIFIED_ZERO")]),
     );
-    expect(change?.absolute).toBe(5);
+    // The DELTA is exact - both periods are fully covered. Only the RATIO is
+    // undefined. Milestone B conflated the two and lost the exact delta.
+    expect(change?.observedDelta).toBe(5);
+    expect(change?.exactDelta).toBe(5);
     expect(change?.percentage).toBeNull();
-    expect(change?.kind).toBe("UNDEFINED_ZERO_BASELINE");
-    expect(change?.note).toMatch(/not\s+infinite/i);
+    expect(change?.kind).toBe("EXACT_UNDEFINED_PERCENTAGE");
+    expect(change?.note).toMatch(/not infinite/i);
   });
 
-  test("both periods zero is no change and no ratio", () => {
+  test("both periods zero and covered is an exact zero change", () => {
     const [change] = compareMeasures(
-      [{ key: "github.commits", unit: "count" }],
-      { "github.commits": 0 },
-      { "github.commits": 0 },
-      { currentHasUnknown: false, previousHasUnknown: false },
+      COMMITS,
+      bucketOf([dayRow("2026-12-02", 0, "VERIFIED_ZERO")]),
+      bucketOf([dayRow("2026-12-01", 0, "VERIFIED_ZERO")]),
     );
-    expect(change?.absolute).toBe(0);
+    expect(change?.exactDelta).toBe(0);
     expect(change?.percentage).toBeNull();
-    expect(change?.note).toMatch(/no change and no ratio/i);
+    expect(change?.note).toMatch(/no change, and no ratio/i);
   });
 
-  test("unknown coverage suppresses the percentage entirely", () => {
+  test("incomplete coverage gives observedDelta but no exactDelta", () => {
     const [change] = compareMeasures(
-      [{ key: "github.commits", unit: "count" }],
-      { "github.commits": 10 },
-      { "github.commits": 5 },
-      { currentHasUnknown: false, previousHasUnknown: true },
+      COMMITS,
+      bucketOf([dayRow("2026-12-02", 10, "OBSERVED")]),
+      bucketOf([dayRow("2026-12-01", 5, "UNKNOWN")]),
     );
-    // 10 vs 5 would be +100%, but the baseline period has unknown days, so the
-    // comparison is a measurement against a lower bound.
-    expect(change?.kind).toBe("LOWER_BOUND_UNKNOWN_COVERAGE");
+    // 10 vs 5 would be +100%, but the baseline period has an uncitable day.
+    expect(change?.observedDelta).toBe(5);
+    expect(change?.exactDelta).toBeNull();
     expect(change?.percentage).toBeNull();
-    expect(change?.note).toMatch(/false precision/i);
+    expect(change?.kind).toBe("OBSERVED_ONLY_INCOMPLETE_COVERAGE");
+    expect(change?.coverage.previous.uncitableDays).toBe(1);
+    expect(change?.coverage.current.complete).toBe(true);
   });
 
-  test("an exact comparison does give a percentage", () => {
+  test("an exact comparison gives both deltas and a percentage", () => {
     const [change] = compareMeasures(
-      [{ key: "github.commits", unit: "count" }],
-      { "github.commits": 12 },
-      { "github.commits": 8 },
-      { currentHasUnknown: false, previousHasUnknown: false },
+      COMMITS,
+      bucketOf([dayRow("2026-12-02", 12, "OBSERVED")]),
+      bucketOf([dayRow("2026-12-01", 8, "OBSERVED")]),
     );
     expect(change?.kind).toBe("EXACT");
+    expect(change?.observedDelta).toBe(4);
+    expect(change?.exactDelta).toBe(4);
     expect(change?.percentage).toBe(50);
+  });
+
+  test("completeness is assessed PER METRIC, not across all of them", () => {
+    // The bug this fixes: one metric's permanent limitation suppressed every
+    // other metric's percentage, so every comparison read LOWER_BOUND.
+    const measures = [
+      { key: "github.commits", unit: "count" },
+      { key: "leetcode.accepted_observed", unit: "count" },
+    ];
+    const day = (
+      date: string,
+      commits: number,
+      lc: number,
+      lcState: "OBSERVED" | "UNKNOWN",
+    ): DayRow => ({
+      date: date as LocalDate,
+      measures: { "github.commits": commits, "leetcode.accepted_observed": lc },
+      // GitHub is fully covered; LeetCode can never prove absence.
+      coverage: {
+        "github.commits": commits > 0 ? "OBSERVED" : "VERIFIED_ZERO",
+        "leetcode.accepted_observed": lcState,
+      },
+      qualifyingActivity: commits > 0 || lc > 0,
+      state: commits > 0 || lc > 0 ? "ACTIVE" : "UNKNOWN",
+      overallCoverage: lcState === "UNKNOWN" ? "PARTIAL" : "OBSERVED",
+    });
+
+    const current = toBucket(
+      "cur",
+      "2026-12-02" as LocalDate,
+      "2026-12-02" as LocalDate,
+      [day("2026-12-02", 6, 1, "UNKNOWN")],
+      measures,
+    );
+    const previous = toBucket(
+      "prev",
+      "2026-12-01" as LocalDate,
+      "2026-12-01" as LocalDate,
+      [day("2026-12-01", 3, 2, "UNKNOWN")],
+      measures,
+    );
+
+    const changes = compareMeasures(measures, current, previous);
+    const byKey = new Map(changes.map((c) => [c.key, c]));
+    // GitHub is exact despite LeetCode sitting in the same response.
+    expect(byKey.get("github.commits")?.kind).toBe("EXACT");
+    expect(byKey.get("github.commits")?.exactDelta).toBe(3);
+    expect(byKey.get("github.commits")?.percentage).toBe(100);
+    // LeetCode is observed-only, for its own reason.
+    expect(byKey.get("leetcode.accepted_observed")?.kind).toBe(
+      "OBSERVED_ONLY_INCOMPLETE_COVERAGE",
+    );
+    expect(byKey.get("leetcode.accepted_observed")?.exactDelta).toBeNull();
+    expect(byKey.get("leetcode.accepted_observed")?.observedDelta).toBe(-1);
+  });
+
+  test("future dates do not count against a metric's completeness", () => {
+    const [change] = compareMeasures(
+      COMMITS,
+      bucketOf([
+        dayRow("2026-12-09", 4, "OBSERVED"),
+        dayRow("2026-12-11", 0, "FUTURE"),
+      ]),
+      bucketOf([dayRow("2026-12-01", 2, "OBSERVED")]),
+    );
+    // One elapsed day, fully covered: the unborn date is not a coverage hole.
+    expect(change?.coverage.current.elapsedDays).toBe(1);
+    expect(change?.coverage.current.complete).toBe(true);
+    expect(change?.kind).toBe("EXACT");
   });
 
   test("an incomplete current period truncates the previous to equal elapsed days", () => {
@@ -729,7 +830,23 @@ describe("period analytics", () => {
     const commits = body.data.changes.find((c: any) => c.key === "github.commits");
     expect(commits.previous).toBe(2);
     expect(commits.current).toBe(2);
-    expect(commits.absolute).toBe(0);
+    expect(commits.observedDelta).toBe(0);
+    // GitHub is swept across both windows, so this one IS exact even though
+    // other metrics in the same response are observed-only. Baseline 2 is
+    // non-zero, so a percentage exists too - and it is 0%.
+    expect(commits.kind).toBe("EXACT");
+    expect(commits.exactDelta).toBe(0);
+    expect(commits.percentage).toBe(0);
+    expect(commits.coverage.current.complete).toBe(true);
+    expect(commits.coverage.previous.complete).toBe(true);
+
+    // The point of the per-metric fix: LeetCode in the SAME response is not
+    // exact, and that no longer contaminates GitHub.
+    const lc = body.data.changes.find(
+      (c: any) => c.key === "leetcode.accepted_observed",
+    );
+    if (lc !== undefined) expect(lc.kind).toBe("OBSERVED_ONLY_INCOMPLETE_COVERAGE");
+    expect(body.data.deltaSemantics).toMatch(/per metric/i);
     expect(body.data.previous.fullPeriod).toEqual({ from: "2026-11-01", to: "2026-11-30" });
     expect(body.data.comparisonNote).toMatch(/truncated/i);
   });

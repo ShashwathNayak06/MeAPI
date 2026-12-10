@@ -36,6 +36,13 @@ const env = parseEnv(process.env);
 const logger = createLogger({ level: env.LOG_LEVEL });
 const prisma = createPrismaClient({ databaseUrl: env.DATABASE_URL });
 
+// Same guard as the server: a sync writes new projections, so running one
+// under a changed timezone is exactly how the corruption would be introduced.
+const { assertTimezoneMatchesProjections } = await import("../src/lib/projection-guard.ts");
+const guard = await assertTimezoneMatchesProjections(prisma, env.APP_TIMEZONE);
+if (guard.message !== null) process.stdout.write(`note: ${guard.message}
+`);
+
 registerProviders({ env, prisma, logger });
 
 const engine = new SyncEngine({

@@ -549,3 +549,53 @@ Coding seconds, commits and submissions have different units; combining them
 produces a number with no interpretation. The only cross-provider aggregate is
 a count of **active days**, which is unit-free. Coding duration in particular
 is time an editor reported activity, not a measure of output or effort.
+
+---
+
+## Comparison deltas (Phase 5 closure)
+
+### `observedDelta` versus `exactDelta`
+Two different quantities, both reported:
+
+| Field | Meaning | When available |
+|---|---|---|
+| `observedDelta` | the difference between what was **observed** in each period | always |
+| `exactDelta` | the change in the **real** quantity | only when both periods are exhaustively covered *for that metric* |
+| `percentage` | derived from `exactDelta` alone | and `null` for a zero baseline |
+
+`observedDelta: +3` means "three more were observed". It does **not** mean "you
+did three more" unless `exactDelta` is also `+3` — the unobserved parts of
+either period could move the real figure either way.
+
+| Kind | Meaning |
+|---|---|
+| `EXACT` | both periods covered, baseline non-zero. `exactDelta` and `percentage` are real |
+| `EXACT_UNDEFINED_PERCENTAGE` | both covered, baseline 0. The **delta is exact**; only the ratio is undefined. `0 → 5` is neither `+500%` nor infinite |
+| `OBSERVED_ONLY_INCOMPLETE_COVERAGE` | a period has uncitable elapsed days. Only `observedDelta` is available |
+
+### Completeness is per metric
+Each change carries `coverage.current` and `coverage.previous`:
+
+```
+elapsedDays   dates in the period that have happened (future dates excluded)
+citableDays   of those, days whose value is a measurement
+uncitableDays days nothing can speak for, or that a non-exhaustive source saw
+complete      citableDays === elapsedDays
+```
+
+One metric being incomplete says **nothing** about the others. On real data
+`github.commits` is `EXACT` at `+150%` in the same response where
+`leetcode.accepted_observed` is observed-only at `1/10` citable days — because
+LeetCode's 20-entry window can never prove absence while GitHub's sweep is
+exhaustive for its own narrow metric.
+
+`activeDays` follows the same rules: the count is citable only when every
+elapsed day could be classified, since an unknown day might have been active.
+
+### Timezone changes are refused, not absorbed
+`APP_TIMEZONE` is baked into every stored `local_date` at write time. Changing
+it without a projection rebuild would leave old and new rows describing
+different 24-hour windows under the same dates. The server and `sync:now`
+therefore **refuse to start** when the configured zone differs from
+`profiles.timezone` and any derived row exists. A zone change on an empty
+database is adopted instead. See `docs/BACKLOG.md` item 1 for the rebuild.

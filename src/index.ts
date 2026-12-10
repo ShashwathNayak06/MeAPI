@@ -12,6 +12,7 @@ import { createLogger } from "./lib/logger.ts";
 import type { LocalDate } from "./lib/time.ts";
 import { registerProviders } from "./providers/bootstrap.ts";
 import { SyncEngine } from "./sync/engine.ts";
+import { assertTimezoneMatchesProjections } from "./lib/projection-guard.ts";
 import { SyncRunner } from "./sync/runner.ts";
 
 async function main(): Promise<void> {
@@ -38,6 +39,26 @@ async function main(): Promise<void> {
     logger.info("database connected", { latencyMs: health.latencyMs });
   } else {
     logger.error("database unreachable at boot", { error: health.error });
+  }
+
+  // Refuse to start on a timezone that does not match the stored projections.
+  //
+  // Every local_date is derived using APP_TIMEZONE at write time, so changing
+  // it without rebuilding leaves old rows describing one 24-hour window and
+  // new rows another, under the same dates and with nothing to tell them
+  // apart. The rebuild is deferred to post-MVP (docs/BACKLOG.md), so until it
+  // exists a loud refusal is the only safe behaviour - that failure is
+  // recoverable in one line, a corrupted projection is not recoverable at all.
+  //
+  // Checked only when the database is reachable: a connection failure must
+  // still allow the process up to serve /health.
+  if (health.ok) {
+    const guard = await assertTimezoneMatchesProjections(prisma, env.APP_TIMEZONE);
+    if (guard.message !== null) {
+      logger.warn("timezone projection guard", { status: guard.status, message: guard.message });
+    } else {
+      logger.info("timezone projections consistent", { timezone: guard.timezone });
+    }
   }
 
   registerProviders({ env, prisma, logger });
