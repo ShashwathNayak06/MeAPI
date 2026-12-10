@@ -49,6 +49,11 @@ export interface MockScenario {
   readonly onRequest?: (req: RecordedRequest, index: number) => void;
   /** Serve only one page of commits, for the incremental tests. */
   readonly commitPages?: number;
+  /**
+   * Force search to report this many results, simulating GitHub's 1,000-result
+   * cap so the recursive window-splitting path can be exercised.
+   */
+  readonly searchIssueCount?: number;
 }
 
 export interface MockTransport {
@@ -128,6 +133,24 @@ export function createGitHubMock(scenario: MockScenario = {}): MockTransport {
       if (scenario.graphqlErrors !== undefined) {
         return json({ errors: scenario.graphqlErrors }, { headers: rateHeaders });
       }
+      // Simulate a search window GitHub reports as larger than it will serve.
+      if (
+        scenario.searchIssueCount !== undefined &&
+        (operation === "AuthoredPullRequests" || operation === "AuthoredIssues")
+      ) {
+        const base =
+          operation === "AuthoredPullRequests" ? fixtures.pullRequests : fixtures.issues;
+        return json(
+          {
+            data: {
+              ...base,
+              search: { ...base.search, issueCount: scenario.searchIssueCount },
+            },
+          },
+          { headers: rateHeaders },
+        );
+      }
+
       const data =
         operation === "ViewerProfile"
           ? fixtures.profile

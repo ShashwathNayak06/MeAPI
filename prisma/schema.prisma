@@ -249,6 +249,19 @@ model SyncJob {
   recordsCreated Int @default(0) @map("records_created")
   recordsUpdated Int @default(0) @map("records_updated")
   recordsSkipped Int @default(0) @map("records_skipped")
+  /// Rows the provider returned that could not be persisted. Distinct from
+  /// `skipped` (a deliberate no-op, e.g. an already-present row).
+  recordsFailed  Int @default(0) @map("records_failed")
+
+  /// Live progress, flushed periodically while a job runs (not only at the
+  /// end). A 50-second backfill is opaque without this, and a crashed job
+  /// otherwise retains no counters at all.
+  currentCapability     String? @map("current_capability")
+  capabilitiesTotal     Int?    @map("capabilities_total")
+  capabilitiesCompleted Int     @default(0) @map("capabilities_completed")
+  /// Last time the running job wrote progress. Lets `/sync/status` distinguish
+  /// "working" from "wedged" without guessing.
+  heartbeatAt DateTime? @map("heartbeat_at") @db.Timestamptz(3)
 
   /// Stable machine-readable failure class (RATE_LIMITED, UNAUTHORIZED, ...).
   errorKind    String? @map("error_kind")
@@ -780,6 +793,16 @@ model ProviderCoverage {
   /// "leetcode exposes no submission history". Surfaced in API responses so
   /// a short history is explained rather than looking like inactivity.
   historyLimitReason String? @map("history_limit_reason") @db.Text
+
+  /// Machine-readable caveats about what this coverage actually means.
+  ///
+  /// A successful sync of a window does NOT prove the window is fully
+  /// represented: GitHub lists only the default branch, search truncates at
+  /// 1,000 results, and some repositories are inaccessible. Each entry is
+  /// `{ code, detail, capability? }` so a client can distinguish "complete"
+  /// from "complete as far as the provider permits" instead of inferring it
+  /// from prose (requirement 4).
+  limitations Json @default("[]")
 
   lastVerifiedAt DateTime @default(now()) @map("last_verified_at") @db.Timestamptz(3)
 

@@ -11,6 +11,7 @@ import type { Logger } from "../lib/logger.ts";
 import type { LocalDate } from "../lib/time.ts";
 import { GitHubClient } from "./github/client.ts";
 import { checkGitHubConfig, createGitHubProvider } from "./github/provider.ts";
+import { recordLimitation } from "../sync/coverage.ts";
 import { clearRegistryForTesting, registerProvider } from "./registry.ts";
 
 export interface BootstrapOptions {
@@ -66,6 +67,15 @@ export function registerProviders(options: BootstrapOptions): void {
           orderBy: { pushedAt: "desc" },
         });
         return rows;
+      },
+
+      onLimitation: async (capability, limitation) => {
+        // Best effort: a missing caveat must not fail a sync that worked.
+        await recordLimitation(prisma, "GITHUB", capability, limitation).catch(
+          (error: unknown) => {
+            logger.debug("could not record coverage limitation", { capability, error });
+          },
+        );
       },
 
       readContributedRepoNames: async () => {

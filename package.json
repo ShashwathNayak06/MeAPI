@@ -22,6 +22,7 @@
     "db:status": "npx --no-install prisma migrate status",
     "db:seed": "bun run prisma/seed.ts",
     "db:verify": "bun run scripts/verify-migration.ts",
+    "db:test:setup": "bun run scripts/test-db-setup.ts",
     "key:create": "bun run scripts/create-api-key.ts",
     "sync:now": "bun run scripts/sync-now.ts"
   },

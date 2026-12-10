@@ -55,6 +55,12 @@ export interface CoverageState {
   readonly latestSyncedDate: LocalDate | null;
   readonly backfillCompleted: boolean;
   readonly historyLimitReason: string | null;
+  /**
+   * Machine-readable caveats about what this coverage means. A fully covered
+   * range can still be incomplete - default-branch-only collection, a
+   * saturated search window, an inaccessible repository (requirement 4).
+   */
+  readonly limitations?: ReadonlyArray<{ code: string; detail: string }>;
 }
 
 export interface GapState {

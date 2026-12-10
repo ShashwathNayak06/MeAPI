@@ -36,6 +36,14 @@ export const CoverageSchema = z
     historyLimitReason: z.string().nullable().openapi({
       example: "WakaTime free plan restricts historical ranges",
     }),
+    limitations: z
+      .array(z.object({ code: z.string(), detail: z.string() }))
+      .openapi({
+        description:
+          "Caveats about what this coverage means. A fully covered range can " +
+          "still be incomplete - e.g. DEFAULT_BRANCH_ONLY, " +
+          "SEARCH_WINDOW_SATURATED, REPOSITORY_INACCESSIBLE.",
+      }),
   })
   .openapi("Coverage");
 

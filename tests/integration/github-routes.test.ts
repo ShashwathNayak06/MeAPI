@@ -86,16 +86,27 @@ afterAll(async () => {
   await harness.prisma.$disconnect();
 });
 
-const GITHUB_ENDPOINTS = [
+/**
+ * Endpoints a key with plain `read:github` may call.
+ *
+ * `/github/contributions` is deliberately NOT here: GitHub's calendar total
+ * includes restrictedContributionsCount (private-repository activity) and does
+ * not itemise it, so there is no public-safe projection of that data. It is
+ * gated behind read:github:private instead of partially served.
+ */
+const PUBLIC_SAFE_ENDPOINTS = [
   "/api/v1/github/profile",
   "/api/v1/github/stats",
   "/api/v1/github/repositories",
   "/api/v1/github/commits",
-  "/api/v1/github/contributions",
   "/api/v1/github/pull-requests",
   "/api/v1/github/issues",
   "/api/v1/github/languages",
 ] as const;
+
+const PRIVATE_ONLY_ENDPOINTS = ["/api/v1/github/contributions"] as const;
+
+const GITHUB_ENDPOINTS = [...PUBLIC_SAFE_ENDPOINTS, ...PRIVATE_ONLY_ENDPOINTS] as const;
 
 describe("authentication and authorisation", () => {
   test("every GitHub endpoint rejects an anonymous caller", async () => {
@@ -112,11 +123,35 @@ describe("authentication and authorisation", () => {
     }
   });
 
-  test("a key with read:github succeeds", async () => {
-    for (const path of GITHUB_ENDPOINTS) {
+  test("a key with read:github succeeds on public-safe endpoints", async () => {
+    for (const path of PUBLIC_SAFE_ENDPOINTS) {
       const response = await app.request(path, { headers: authHeaders(publicKey.raw) });
       expect(response.status).toBe(200);
     }
+  });
+
+  test("contribution aggregates are gated behind read:github:private", async () => {
+    // The calendar total provably contains private activity that GitHub will
+    // not itemise, so a public-scoped key must not receive it at all.
+    for (const path of PRIVATE_ONLY_ENDPOINTS) {
+      const denied = await app.request(path, { headers: authHeaders(publicKey.raw) });
+      expect(denied.status).toBe(403);
+
+      const allowed = await app.request(path, { headers: authHeaders(privateKey.raw) });
+      expect(allowed.status).toBe(200);
+    }
+  });
+
+  test("stats withholds the calendar total from a public-scoped key", async () => {
+    const response = await app.request("/api/v1/github/stats", {
+      headers: authHeaders(publicKey.raw),
+    });
+    const body = (await response.json()) as {
+      data: { contributions: { calendarTotal: number | null; withheldReason: string | null } };
+    };
+    // Null with a stated reason, not a silent zero and not the real figure.
+    expect(body.data.contributions.calendarTotal).toBeNull();
+    expect(body.data.contributions.withheldReason).toContain("read:github:private");
   });
 });
 
@@ -240,7 +275,7 @@ describe("commits vs contributions are distinct metrics", () => {
 
   test("contribution days expose NULL per-type counts, not zeros", async () => {
     const response = await app.request("/api/v1/github/contributions", {
-      headers: authHeaders(publicKey.raw),
+      headers: authHeaders(privateKey.raw),
     });
     const body = (await response.json()) as {
       data: {
@@ -260,7 +295,7 @@ describe("commits vs contributions are distinct metrics", () => {
 
   test("a genuine zero-activity day is reported as 0", async () => {
     const response = await app.request("/api/v1/github/contributions", {
-      headers: authHeaders(publicKey.raw),
+      headers: authHeaders(privateKey.raw),
     });
     const body = (await response.json()) as {
       data: { days: Array<{ date: string; totalContributions: number }> };
@@ -282,7 +317,7 @@ describe("reads are served from PostgreSQL, never from GitHub", () => {
 
   test("every response carries freshness metadata", async () => {
     for (const path of GITHUB_ENDPOINTS) {
-      const response = await app.request(path, { headers: authHeaders(publicKey.raw) });
+      const response = await app.request(path, { headers: authHeaders(privateKey.raw) });
       const body = (await response.json()) as {
         meta: { freshness?: Record<string, { status: string; coverage: unknown }> };
       };

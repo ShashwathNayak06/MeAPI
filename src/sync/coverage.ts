@@ -122,6 +122,79 @@ export async function upsertCoverage(
 }
 
 /**
+ * A caveat about what coverage actually means for a capability.
+ *
+ * A successful sync of a window does NOT prove the window is fully
+ * represented. These codes let a client tell "complete" from "complete as far
+ * as the provider permits" without parsing prose (requirement 4).
+ */
+export type LimitationCode =
+  /** Commits were listed from the default branch only. */
+  | "DEFAULT_BRANCH_ONLY"
+  /** One or more repositories could not be read (404/403). */
+  | "REPOSITORY_INACCESSIBLE"
+  /** A search slice hit the provider's result cap even at minimum width. */
+  | "SEARCH_WINDOW_SATURATED"
+  /** The provider aggregates private activity instead of itemising it. */
+  | "PRIVATE_ACTIVITY_NOT_ITEMISED"
+  /** The provider's plan or policy restricts how far back history goes. */
+  | "PROVIDER_HISTORY_RESTRICTED"
+  /** Only recent records are exposed; older history can never be backfilled. */
+  | "RECENT_ONLY_NO_BACKFILL";
+
+export interface Limitation {
+  readonly code: LimitationCode;
+  readonly detail: string;
+}
+
+/**
+ * Appends a limitation, replacing any existing entry with the same code.
+ *
+ * Done in SQL rather than read-modify-write so two capabilities finishing at
+ * once cannot clobber each other's entries, and so a repeated sync produces one
+ * entry per code instead of a growing pile of duplicates.
+ */
+export async function recordLimitation(
+  tx: Pick<Prisma.TransactionClient, "$executeRaw">,
+  provider: Provider,
+  capability: string,
+  limitation: Limitation,
+): Promise<void> {
+  const entry = JSON.stringify({
+    code: limitation.code,
+    detail: limitation.detail,
+    recordedAt: new Date().toISOString(),
+  });
+
+  // INSERT ... ON CONFLICT rather than UPDATE: limitations are recorded during
+  // fetch(), which runs BEFORE the first batch creates the coverage row. A
+  // plain UPDATE silently matched zero rows and every caveat was lost.
+  await tx.$executeRaw`
+    INSERT INTO provider_coverage (
+      id, provider, capability, backfill_completed, limitations, last_verified_at
+    )
+    VALUES (
+      gen_random_uuid()::text,
+      ${provider}::"Provider",
+      ${capability},
+      false,
+      jsonb_build_array(${entry}::jsonb),
+      now()
+    )
+    ON CONFLICT (provider, capability) DO UPDATE SET
+      limitations = COALESCE(
+        (
+          SELECT jsonb_agg(element)
+          FROM jsonb_array_elements(provider_coverage.limitations::jsonb) AS element
+          WHERE element->>'code' <> ${limitation.code}
+        ),
+        '[]'::jsonb
+      ) || jsonb_build_array(${entry}::jsonb),
+      last_verified_at = now()
+  `;
+}
+
+/**
  * Records a stretch of history we know we do not have.
  *
  * Idempotent on (provider, capability, startDate, endDate) so a repeatedly

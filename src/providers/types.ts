@@ -100,10 +100,24 @@ export interface NormalizedBatch {
   readonly observedRange: { readonly from: LocalDate; readonly to: LocalDate } | null;
 }
 
+/**
+ * What a persist() call actually did. The distinctions are load-bearing:
+ *
+ *   created - a row that did not exist before.
+ *   updated - an existing row whose values were refreshed. An upsert is NOT
+ *             automatically a create; counting it as one overstates growth and
+ *             makes an idempotent re-sync look like it imported everything
+ *             again.
+ *   skipped - a deliberate no-op: already present and unchanged, or a row we
+ *             chose not to store.
+ *   failed  - the provider returned it but it could not be persisted. Distinct
+ *             from skipped, because this one needs investigating.
+ */
 export interface PersistStats {
   readonly created: number;
   readonly updated: number;
   readonly skipped: number;
+  readonly failed: number;
 }
 
 /**

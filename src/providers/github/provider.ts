@@ -21,6 +21,7 @@ import {
   type LocalDate,
 } from "../../lib/time.ts";
 import { ProviderError } from "../../sync/backoff.ts";
+import type { Limitation } from "../../sync/coverage.ts";
 import type {
   CapabilitySync,
   ConfigStatus,
@@ -79,6 +80,13 @@ export interface GitHubProviderOptions {
   readonly readContributedRepoNames: () => Promise<string[]>;
   /** Caps commits work in tests and bounded initial syncs. */
   readonly maxRepositoriesForCommits?: number;
+  /**
+   * Records a caveat about what a capability's coverage really means.
+   *
+   * Passed in rather than written directly because fetch() runs outside the
+   * persist transaction, and because the core engine owns the coverage tables.
+   */
+  readonly onLimitation?: (capability: string, limitation: Limitation) => Promise<void>;
 }
 
 type Tx = Prisma.TransactionClient;
@@ -122,6 +130,23 @@ export function yearWindows(
 export function createGitHubProvider(options: GitHubProviderOptions): DataProvider {
   const { client, login, timeZone } = options;
 
+  const limit = async (capability: string, limitation: Limitation): Promise<void> => {
+    await options.onLimitation?.(capability, limitation);
+  };
+
+  /** Turns a saturated search window into a durable coverage limitation. */
+  const noteSaturation =
+    (capability: string) =>
+    (window: { from: LocalDate; to: LocalDate }, count: number): void => {
+      void limit(capability, {
+        code: "SEARCH_WINDOW_SATURATED",
+        detail:
+          `GitHub search reported ${count} results for ${window.from}..${window.to} ` +
+          `but serves at most 1,000. This window could not be narrowed further, ` +
+          `so results for it are incomplete.`,
+      });
+    };
+
   // -------------------------------------------------------------------------
   // profile
   // -------------------------------------------------------------------------
@@ -152,7 +177,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
 
     async persist(batch, tx) {
       const record = (batch.records as ProfileRecord[])[0];
-      if (record === undefined) return { created: 0, updated: 0, skipped: 0 };
+      if (record === undefined) return { created: 0, updated: 0, skipped: 0, failed: 0 };
       const client_ = tx as Tx;
 
       await client_.integration.update({
@@ -194,7 +219,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
           },
         });
       }
-      return { created: 0, updated: 1, skipped: 0 };
+      return { created: 0, updated: 1, skipped: 0, failed: 0 };
     },
 
     nextCursor: () => null,
@@ -318,7 +343,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         }
       }
 
-      return { created, updated, skipped: 0 };
+      return { created, updated, skipped: 0, failed: 0 };
     },
 
     nextCursor: () => null,
@@ -376,28 +401,37 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
 
     async persist(batch, tx) {
       const records = (batch.records as ContributionsRecords[])[0];
-      if (records === undefined) return { created: 0, updated: 0, skipped: 0 };
+      if (records === undefined) return { created: 0, updated: 0, skipped: 0, failed: 0 };
       const client_ = tx as Tx;
 
-      let written = 0;
+      // An upsert must not be reported as a create. Postgres exposes the
+      // difference through `xmax`: it is 0 for a freshly inserted row and
+      // non-zero for one updated by ON CONFLICT. That is one round trip per
+      // day AND accurate counts, where upsert()-then-guess is neither.
+      //
+      // The per-type columns are deliberately absent, so they stay NULL:
+      // GitHub does not break the calendar down per day and 0 would be a
+      // fabrication (F15 / requirement 3).
+      let created = 0;
+      let updated = 0;
       for (const day of records.days) {
-        await client_.githubContributionDay.upsert({
-          where: { date: localDateToDbDate(day.date) },
-          update: {
-            totalContributions: day.totalContributions,
-            sourceWindowStart: localDateToDbDate(records.windowTotals.from),
-            syncedAt: new Date(),
-          },
-          create: {
-            date: localDateToDbDate(day.date),
-            totalContributions: day.totalContributions,
-            // The per-type columns stay NULL on purpose: GitHub does not break
-            // the calendar down per day, and zero would be a fabrication
-            // (F15 / requirement 3).
-            sourceWindowStart: localDateToDbDate(records.windowTotals.from),
-          },
-        });
-        written += 1;
+        const rows = await client_.$queryRaw<Array<{ inserted: boolean }>>`
+          INSERT INTO github_contribution_days
+            (date, total_contributions, source_window_start, synced_at)
+          VALUES (
+            ${localDateToDbDate(day.date)}::date,
+            ${day.totalContributions},
+            ${localDateToDbDate(records.windowTotals.from)}::date,
+            now()
+          )
+          ON CONFLICT (date) DO UPDATE SET
+            total_contributions = EXCLUDED.total_contributions,
+            source_window_start = EXCLUDED.source_window_start,
+            synced_at = now()
+          RETURNING (xmax = 0) AS inserted
+        `;
+        if (rows[0]?.inserted === true) created += 1;
+        else updated += 1;
       }
 
       // Window-level totals, which genuinely are window-level.
@@ -431,6 +465,20 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         });
       }
 
+      // GitHub folds private activity into one opaque number rather than
+      // itemising it, so the calendar cannot be reconciled against our own
+      // per-repository rows. Recorded so the API can say so (F20).
+      if (totals.restrictedContributions > 0) {
+        await limit("contributions", {
+          code: "PRIVATE_ACTIVITY_NOT_ITEMISED",
+          detail:
+            `GitHub reported ${totals.restrictedContributions} restricted (private) ` +
+            `contributions for ${totals.from}..${totals.to} without itemising them. ` +
+            `The calendar total therefore includes private activity that cannot be ` +
+            `attributed to a repository or a date type.`,
+        });
+      }
+
       // The repositories I actually committed to in this window, including
       // ones I do not own. `commits` reads this back.
       await client_.metricSnapshot.upsert({
@@ -461,7 +509,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         },
       });
 
-      return { created: written, updated: 0, skipped: 0 };
+      return { created, updated, skipped: 0, failed: 0 };
     },
 
     // The cursor is the last day we actually stored, so an interrupted
@@ -480,6 +528,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
       "not visible to the token are not collected.",
 
     async *fetch(ctx) {
+      const inaccessible: string[] = [];
       const known = await options.readRepositories();
       const byName = new Map(known.map((repo) => [repo.nameWithOwner, repo]));
 
@@ -494,10 +543,19 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         if (resolved !== null) targets.push(resolved);
       }
 
-      const limit = options.maxRepositoriesForCommits ?? targets.length;
+      const maxRepos = options.maxRepositoriesForCommits ?? targets.length;
       const backfillFrom = clampBackfillStart(options.backfillStartDate);
 
-      for (const repo of targets.slice(0, limit)) {
+      // Declared every run: this is a standing property of how GitHub lists
+      // commits, not an incident (F16).
+      await limit("commits", {
+        code: "DEFAULT_BRANCH_ONLY",
+        detail:
+          "Commits are listed from each repository's default branch only. " +
+          "Work that never reached the default branch is not represented.",
+      });
+
+      for (const repo of targets.slice(0, maxRepos)) {
         const since =
           ctx.mode === "FULL_BACKFILL" || repo.commitCursor === null
             ? `${backfillFrom}T00:00:00Z`
@@ -542,10 +600,26 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
             ctx.logger.warn("commits", `skipping repository (${error.kind})`, {
               repository: repo.nameWithOwner,
             });
+            // An empty repository is not missing data - there is nothing to
+            // miss. An inaccessible one genuinely narrows coverage, so only
+            // that case becomes a limitation.
+            if (error.kind !== "RESOURCE_EMPTY") {
+              inaccessible.push(repo.nameWithOwner);
+            }
             continue;
           }
           throw error;
         }
+      }
+
+      if (inaccessible.length > 0) {
+        await limit("commits", {
+          code: "REPOSITORY_INACCESSIBLE",
+          detail:
+            `${inaccessible.length} repositor${inaccessible.length === 1 ? "y was" : "ies were"} ` +
+            `not readable with this token (deleted, transferred, or permission removed), ` +
+            `so any commits in them are absent from this coverage window.`,
+        });
       }
     },
 
@@ -562,16 +636,16 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
     async persist(batch, tx) {
       const records = batch.records as CommitRecord[];
       const client_ = tx as Tx;
-      if (records.length === 0) return { created: 0, updated: 0, skipped: 0 };
+      if (records.length === 0) return { created: 0, updated: 0, skipped: 0, failed: 0 };
 
       const repoExternalId = records[0]?.repositoryExternalId;
-      if (repoExternalId === undefined) return { created: 0, updated: 0, skipped: 0 };
+      if (repoExternalId === undefined) return { created: 0, updated: 0, skipped: 0, failed: 0 };
 
       const repository = await client_.githubRepository.findUnique({
         where: { externalId: repoExternalId },
         select: { id: true },
       });
-      if (repository === null) return { created: 0, updated: 0, skipped: records.length };
+      if (repository === null) return { created: 0, updated: 0, skipped: records.length, failed: 0 };
 
       // createMany + skipDuplicates against the (repository_id, sha) unique
       // constraint is what makes re-syncing idempotent AND silently
@@ -610,7 +684,10 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
       return {
         created: result.count,
         updated: 0,
+        // createMany+skipDuplicates returns only the insert count, so the
+        // remainder were already present - genuinely skipped, not updated.
         skipped: records.length - result.count,
+        failed: 0,
       };
     },
 
@@ -635,6 +712,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         ctx,
         options.backfillStartDate,
         "pull_requests",
+        noteSaturation("pull_requests"),
       );
     },
 
@@ -697,7 +775,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         if (before === null) created += 1;
         else updated += 1;
       }
-      return { created, updated, skipped: 0 };
+      return { created, updated, skipped: 0, failed: 0 };
     },
 
     nextCursor: (batch, previous) => batch.observedRange?.to ?? previous,
@@ -716,6 +794,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         ctx,
         options.backfillStartDate,
         "issues",
+        noteSaturation("issues"),
       );
     },
 
@@ -772,7 +851,7 @@ export function createGitHubProvider(options: GitHubProviderOptions): DataProvid
         if (before === null) created += 1;
         else updated += 1;
       }
-      return { created, updated, skipped: 0 };
+      return { created, updated, skipped: 0, failed: 0 };
     },
 
     nextCursor: (batch, previous) => batch.observedRange?.to ?? previous,
@@ -866,6 +945,7 @@ async function* searchByAuthor(
   ctx: SyncContext,
   backfillStartDate: LocalDate | undefined,
   capability: string,
+  onSaturated: (window: { from: LocalDate; to: LocalDate }, count: number) => void,
 ): AsyncGenerator<RawBatch<unknown>> {
   const from =
     ctx.mode === "FULL_BACKFILL" || ctx.cursor === null
@@ -874,33 +954,100 @@ async function* searchByAuthor(
   const to = toLocalDate(ctx.window.end, ctx.timeZone);
 
   for (const window of yearWindows(from, to)) {
-    const q = `author:${login} type:${type} created:${window.from}..${window.to}`;
-    let cursor: string | null = null;
-    let pages = 0;
+    yield* searchWindow(client, login, type, query, ctx, capability, window, 0, onSaturated);
+  }
+}
 
-    for (;;) {
-      pages += 1;
-      const raw = await client.graphql<unknown>(query, { q, cursor }, signalOf(ctx));
-      const parsed = SearchResultSchema.parse(raw);
+/** Below this the window cannot be narrowed further: one calendar day. */
+const MIN_SEARCH_WINDOW_DAYS = 0;
+/** Stops a pathological split from recursing without bound. */
+const MAX_SEARCH_SPLIT_DEPTH = 12;
 
-      if (parsed.search.issueCount >= 1000) {
-        ctx.logger.warn(capability, "search slice saturated at GitHub's 1,000 result cap", {
-          window: `${window.from}..${window.to}`,
-          issueCount: parsed.search.issueCount,
-        });
-      }
+/**
+ * Fetches one search window, splitting it in half when GitHub reports more
+ * results than it will actually serve.
+ *
+ * VERIFIED (F17): search returns at most 1,000 results per query, regardless of
+ * pagination. A window reporting `issueCount >= 1000` is therefore silently
+ * truncated, and the fix is to ask for narrower windows rather than more pages.
+ *
+ * Termination is guaranteed three ways: the window halves each level, recursion
+ * stops at a single day, and depth is capped. If a single DAY still saturates -
+ * 1,000+ items authored in 24 hours - the data genuinely cannot be enumerated
+ * through this endpoint, so the loss is recorded as a limitation rather than
+ * being hidden behind an apparently successful sync.
+ */
+async function* searchWindow(
+  client: GitHubClient,
+  login: string,
+  type: "pr" | "issue",
+  query: string,
+  ctx: SyncContext,
+  capability: string,
+  window: { from: LocalDate; to: LocalDate },
+  depth: number,
+  onSaturated: (window: { from: LocalDate; to: LocalDate }, count: number) => void,
+): AsyncGenerator<RawBatch<unknown>> {
+  const q = `author:${login} type:${type} created:${window.from}..${window.to}`;
+  const spanDays = diffLocalDays(window.from, window.to);
 
-      yield {
-        capability,
-        items: parsed.search.nodes,
-        pageCursor: parsed.search.pageInfo.endCursor,
-        fetchedAt: new Date(),
-      };
+  // One probe request tells us whether this window is servable in full.
+  const probeRaw = await client.graphql<unknown>(query, { q, cursor: null }, signalOf(ctx));
+  const probe = SearchResultSchema.parse(probeRaw);
 
-      if (!parsed.search.pageInfo.hasNextPage || parsed.search.pageInfo.endCursor === null) break;
-      cursor = parsed.search.pageInfo.endCursor;
-      if (pages > 25) break; // 25 * 50 = 1,250 > the cap, so this is unreachable in practice
+  if (probe.search.issueCount >= 1000) {
+    if (spanDays > MIN_SEARCH_WINDOW_DAYS && depth < MAX_SEARCH_SPLIT_DEPTH) {
+      const midpoint = addLocalDays(window.from, Math.floor(spanDays / 2));
+      ctx.logger.info(capability, "splitting saturated search window", {
+        window: `${window.from}..${window.to}`,
+        issueCount: probe.search.issueCount,
+        depth,
+      });
+      yield* searchWindow(
+        client, login, type, query, ctx, capability,
+        { from: window.from, to: midpoint }, depth + 1, onSaturated,
+      );
+      yield* searchWindow(
+        client, login, type, query, ctx, capability,
+        { from: addLocalDays(midpoint, 1), to: window.to }, depth + 1, onSaturated,
+      );
+      return;
     }
+
+    // Cannot narrow further: report the gap instead of pretending success.
+    ctx.logger.warn(capability, "search window saturated at minimum width; data is truncated", {
+      window: `${window.from}..${window.to}`,
+      issueCount: probe.search.issueCount,
+      spanDays,
+      depth,
+    });
+    onSaturated(window, probe.search.issueCount);
+  }
+
+  // Serve the probe page, then follow the cursor.
+  yield {
+    capability,
+    items: probe.search.nodes,
+    pageCursor: probe.search.pageInfo.endCursor,
+    fetchedAt: new Date(),
+  };
+
+  let cursor = probe.search.pageInfo.endCursor;
+  let hasNext = probe.search.pageInfo.hasNextPage;
+  let pages = 1;
+
+  while (hasNext && cursor !== null && pages <= 25) {
+    pages += 1;
+    const raw = await client.graphql<unknown>(query, { q, cursor }, signalOf(ctx));
+    const parsed = SearchResultSchema.parse(raw);
+    yield {
+      capability,
+      items: parsed.search.nodes,
+      pageCursor: parsed.search.pageInfo.endCursor,
+      fetchedAt: new Date(),
+    };
+    cursor = parsed.search.pageInfo.endCursor;
+    hasNext = parsed.search.pageInfo.hasNextPage;
   }
 }
 

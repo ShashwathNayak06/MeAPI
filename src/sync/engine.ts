@@ -59,6 +59,7 @@ export interface CapabilityOutcome {
   readonly created: number;
   readonly updated: number;
   readonly skipped: number;
+  readonly failed: number;
   readonly fetched: number;
   readonly errorKind?: string;
   readonly errorMessage?: string;
@@ -119,6 +120,84 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/**
+ * Flushes job progress to the database while a capability runs.
+ *
+ * Batched deliberately: writing after every batch would add a round trip to
+ * the hot loop for information nobody reads that often. Writing only at the
+ * end - the previous behaviour - left a 50-second backfill completely opaque
+ * and a crashed job with zero counters. So: flush when enough batches have
+ * accumulated OR enough time has passed, whichever comes first.
+ */
+class ProgressWriter {
+  private readonly prisma: PrismaClient;
+  private readonly jobId: string;
+  private readonly logger: Logger;
+  private readonly everyBatches: number;
+  private readonly everyMs: number;
+
+  private batchesSinceFlush = 0;
+  private lastFlushAt = 0;
+
+  readonly totals = { fetched: 0, created: 0, updated: 0, skipped: 0, failed: 0 };
+  capability: string | null = null;
+  completed = 0;
+
+  constructor(
+    prisma: PrismaClient,
+    jobId: string,
+    logger: Logger,
+    everyBatches = 5,
+    everyMs = 3_000,
+  ) {
+    this.prisma = prisma;
+    this.jobId = jobId;
+    this.logger = logger;
+    this.everyBatches = everyBatches;
+    this.everyMs = everyMs;
+  }
+
+  add(stats: { created: number; updated: number; skipped: number; failed: number }, fetched: number): void {
+    this.totals.fetched += fetched;
+    this.totals.created += stats.created;
+    this.totals.updated += stats.updated;
+    this.totals.skipped += stats.skipped;
+    this.totals.failed += stats.failed;
+    this.batchesSinceFlush += 1;
+  }
+
+  /** Writes if a threshold is met, or unconditionally when `force`. */
+  async maybeFlush(force = false): Promise<void> {
+    const now = Date.now();
+    const due =
+      force ||
+      this.batchesSinceFlush >= this.everyBatches ||
+      now - this.lastFlushAt >= this.everyMs;
+    if (!due) return;
+
+    this.batchesSinceFlush = 0;
+    this.lastFlushAt = now;
+    try {
+      await this.prisma.syncJob.update({
+        where: { id: this.jobId },
+        data: {
+          currentCapability: this.capability,
+          capabilitiesCompleted: this.completed,
+          recordsFetched: this.totals.fetched,
+          recordsCreated: this.totals.created,
+          recordsUpdated: this.totals.updated,
+          recordsSkipped: this.totals.skipped,
+          recordsFailed: this.totals.failed,
+          heartbeatAt: new Date(),
+        },
+      });
+    } catch (error) {
+      // Progress is observability, not correctness: never fail a sync for it.
+      this.logger.debug("could not flush sync progress", { error });
+    }
+  }
 }
 
 export class SyncEngine {
@@ -265,6 +344,16 @@ export class SyncEngine {
       logger: logger.child({ syncJobId: job.id, provider }),
     });
 
+    // Live progress, so a long backfill is observable and a crashed job keeps
+    // the counters it earned.
+    const progress = new ProgressWriter(prisma, job.id, logger);
+    await prisma.syncJob
+      .update({
+        where: { id: job.id },
+        data: { capabilitiesTotal: selected.length, heartbeatAt: startedAt },
+      })
+      .catch(() => undefined);
+
     syncLogger.info("start", `sync started (${request.mode}, ${request.trigger})`, {
       capabilities: selected.map((sync) => sync.capability),
     });
@@ -277,7 +366,12 @@ export class SyncEngine {
         });
         break;
       }
-      outcomes.push(await this.runCapability(sync, request, provider, syncLogger));
+      outcomes.push(await this.runCapability(sync, request, provider, syncLogger, progress));
+      progress.completed += 1;
+      await progress.maybeFlush(true);
+      // Flush log lines per capability rather than only at the end, so a long
+      // run is inspectable through GET /sync/jobs/{id} while it is still going.
+      await syncLogger.flush();
     }
 
     const failed = outcomes.filter((outcome) => !outcome.ok);
@@ -309,8 +403,9 @@ export class SyncEngine {
         created: acc.created + outcome.created,
         updated: acc.updated + outcome.updated,
         skipped: acc.skipped + outcome.skipped,
+        failed: acc.failed + outcome.failed,
       }),
-      { fetched: 0, created: 0, updated: 0, skipped: 0 },
+      { fetched: 0, created: 0, updated: 0, skipped: 0, failed: 0 },
     );
 
     await prisma.syncJob.update({
@@ -323,6 +418,12 @@ export class SyncEngine {
         recordsCreated: totals.created,
         recordsUpdated: totals.updated,
         recordsSkipped: totals.skipped,
+        recordsFailed: totals.failed,
+        // Cleared so a finished job does not look like it is still working on
+        // something, while capabilitiesCompleted keeps the diagnostic value.
+        currentCapability: null,
+        capabilitiesCompleted: outcomes.length,
+        heartbeatAt: finishedAt,
         degradedCapabilities: failed.map((outcome) => outcome.capability),
         ...(failed[0]?.errorKind !== undefined ? { errorKind: failed[0].errorKind } : {}),
         ...(failed[0]?.errorMessage !== undefined
@@ -354,6 +455,7 @@ export class SyncEngine {
     request: RunRequest,
     provider: Provider,
     syncLogger: SyncLogger,
+    progress: ProgressWriter,
   ): Promise<CapabilityOutcome> {
     const { prisma } = this.options;
     const capability = sync.capability;
@@ -363,6 +465,10 @@ export class SyncEngine {
     let created = 0;
     let updated = 0;
     let skippedRows = 0;
+    let failedRows = 0;
+
+    progress.capability = capability;
+    await progress.maybeFlush(true);
 
     const state = await readCapabilityState(prisma, provider, capability);
     let cursor = request.mode === "FULL_BACKFILL" ? null : state.cursor;
@@ -415,7 +521,11 @@ export class SyncEngine {
           created += stats.created;
           updated += stats.updated;
           skippedRows += stats.skipped;
+          failedRows += stats.failed;
           cursor = nextCursor;
+
+          progress.add(stats, rawBatch.items.length);
+          await progress.maybeFlush();
 
           if (rawBatch.degraded !== undefined) {
             syncLogger.warn(capability, "provider served this batch partially", {
@@ -456,7 +566,16 @@ export class SyncEngine {
           created,
           updated,
         });
-        return { capability, ok: true, batches, fetched, created, updated, skipped: skippedRows };
+        return {
+          capability,
+          ok: true,
+          batches,
+          fetched,
+          created,
+          updated,
+          skipped: skippedRows,
+          failed: failedRows,
+        };
       } catch (error) {
         const providerError =
           error instanceof ProviderError
@@ -493,6 +612,7 @@ export class SyncEngine {
             created,
             updated,
             skipped: skippedRows,
+            failed: failedRows,
             errorKind: providerError.kind,
             errorMessage: providerError.message,
           };

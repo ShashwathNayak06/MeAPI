@@ -63,24 +63,46 @@ force-push can carry none that survive.
 > (decision D5) and never derives one from the other. When you want "what GitHub
 > shows on my profile", use `github.contributions.count`.
 
+### Why the commit count and the contribution count differ
+
+GitHub documents when a commit counts as a *contribution*. All of these must
+hold, and each is a reason our stored commit count can legitimately exceed
+GitHub's:
+
+| GitHub's documented rule | Consequence for us |
+|---|---|
+| The commit's email must be linked to the account | A commit authored with an unlinked email is in the repository, and may be in our store if GitHub still attributes it via `?author=`, but is not a contribution. |
+| **Commits in a fork do not count** | We store commits from forks if they are returned; GitHub excludes them from contributions entirely. |
+| Only the **default branch** or `gh-pages` counts | We also read only the default branch, so this one usually agrees - but a repository whose default branch changed can diverge. |
+| Private-repository activity is aggregated into `restrictedContributionsCount` unless the profile setting publishes it | GitHub reports it as one opaque number; we can itemise it directly when the token can read the repository. |
+| The graph can lag by up to 24 hours, and force-pushes/squashes rewrite history | A recent window can disagree simply because GitHub has not caught up. |
+
+There is one more cause that is ours, not GitHub's: **day boundaries**. Our
+`local_date` is an IST day derived from the commit's author date, whereas the
+contribution calendar uses GitHub's own day boundary. A commit near midnight can
+land on different dates in the two systems.
+
 > **Measured on the owner's real account (90-day window, 2026-09-10 to
-> 2026-12-09), the three numbers were:**
+> 2026-12-09):**
 >
-> | Number | Value | What it is |
-> |---|---|---|
-> | `github.commits.count` | **48** | commit objects we fetched and stored (9 merges; 11 in private repos) |
-> | `github.contributions.commit_total` | **35** | GitHub's own count of *commit contributions* in the window |
-> | `github.contributions.count` (calendar) | **82** | GitHub's calendar total, including issues, PRs, reviews and private work |
-> | `github.contributions.restricted_total` | **44** | private activity GitHub refuses to itemise |
+> | Number | Value |
+> |---|---|
+> | Commits stored | **48** (9 merges; 11 in private repos; **0 in forks**) |
+> | of which public, non-fork | **37** |
+> | GitHub `totalCommitContributions` | **35** |
+> | Calendar total | **82** |
+> | `restrictedContributionsCount` | **44** |
 >
-> We stored **more** commits (48) than GitHub attributes as commit
-> contributions (35), because the token can read 14 private repositories
-> directly while GitHub's calendar folds that work into the opaque
-> `restricted_total`. Equally, GitHub reported `pull_request_total: 0` for the
-> window while we stored **5** pull requests - all of them in private
-> repositories. None of these numbers is wrong; they answer different
-> questions, which is exactly why they are stored separately and never summed
-> together.
+> Note what this does **not** show. It would be wrong to say "the gap is the
+> private repositories": 37 public non-fork commits against 35 reported commit
+> contributions still leaves a residual of 2, and forks contributed nothing
+> here at all. The residual is explained by the rules above - unlinked author
+> emails, the 24-hour lag, and IST-versus-GitHub day boundaries - and we do not
+> attribute it to a single cause we have not measured.
+>
+> GitHub also reported `pull_request_total: 0` for this window while we stored
+> **5** pull requests, all in private repositories. The numbers answer different
+> questions, which is why they are stored separately and never summed.
 
 ### `github.commits.net_lines`
 `SUM(additions) - SUM(deletions)`. Reported alongside `added` and `deleted`

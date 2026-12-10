@@ -89,6 +89,7 @@ async function githubFreshness(
               : dbDateToLocalDate(coverage.latestSyncedDate),
           backfillCompleted: coverage.backfillCompleted,
           historyLimitReason: coverage.historyLimitReason,
+          limitations: parseLimitations(coverage.limitations),
         },
     now,
   );
@@ -102,6 +103,26 @@ async function githubFreshness(
       detail: gap.detail,
     })),
   };
+}
+
+/**
+ * Reads the JSONB limitations array defensively.
+ *
+ * It is written by sync runs and read by the API, so a malformed entry must
+ * degrade to "no caveats shown" rather than break the endpoint.
+ */
+function parseLimitations(value: unknown): Array<{ code: string; detail: string }> {
+  if (!Array.isArray(value)) return [];
+  const out: Array<{ code: string; detail: string }> = [];
+  for (const entry of value) {
+    if (entry !== null && typeof entry === "object") {
+      const record = entry as Record<string, unknown>;
+      if (typeof record["code"] === "string" && typeof record["detail"] === "string") {
+        out.push({ code: record["code"], detail: record["detail"] });
+      }
+    }
+  }
+  return out;
 }
 
 /** True when the caller may see private-repository data. */
@@ -196,6 +217,8 @@ export function githubRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
     contributions: z.object({
       calendarTotal: z.number().int().nullable(),
       definition: z.string(),
+      /** Why the figure is null, when it is. */
+      withheldReason: z.string().nullable(),
     }),
     repositories: z.object({
       total: z.number().int(),
@@ -327,11 +350,21 @@ export function githubRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
                 "contribution calendar.",
             },
             contributions: {
-              calendarTotal: calendarSum._sum.totalContributions ?? null,
+              // Withheld without the private scope: this total demonstrably
+              // includes private activity (GitHub's restrictedContributionsCount)
+              // and cannot be split, so serving it to a public key would leak
+              // an aggregate of private work.
+              calendarTotal: includePrivate
+                ? (calendarSum._sum.totalContributions ?? null)
+                : null,
               definition:
                 "GitHub's own contribution calendar total: includes issues, " +
                 "pull requests, reviews and private activity that cannot be " +
                 "itemised. NOT a commit count.",
+              withheldReason: includePrivate
+                ? null
+                : "Requires the read:github:private scope: GitHub's calendar total " +
+                  "includes private-repository activity and cannot be decomposed.",
             },
             repositories: {
               total: repoCount,
@@ -570,11 +603,17 @@ export function githubRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
       tags: ["GitHub"],
       summary: "Daily contribution calendar",
       description:
-        "GitHub's own per-day contribution totals. The per-type breakdown is " +
-        "null because GitHub reports it per WINDOW, not per day - null means " +
-        "unavailable, never zero.",
+        "GitHub's own per-day contribution totals. " +
+        "**Requires `read:github:private`.** GitHub's contribution calendar " +
+        "includes `restrictedContributionsCount` - activity in private " +
+        "repositories - and does NOT itemise it, so the per-day totals cannot " +
+        "be decomposed into public and private parts. There is therefore no " +
+        "public-safe version of this data, and it is gated rather than " +
+        "partially served. " +
+        "The per-type breakdown is null because GitHub reports it per WINDOW, " +
+        "not per day - null means unavailable, never zero.",
       security: [{ bearerAuth: [] }],
-      middleware: [requireScope("read:github")] as const,
+      middleware: [requireScope("read:github:private")] as const,
       request: { query: DateRangeQuery },
       responses: {
         200: {

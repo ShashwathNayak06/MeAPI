@@ -30,6 +30,12 @@ export interface ProviderFreshness {
     readonly latestSyncedDate: string | null;
     readonly backfillCompleted: boolean;
     readonly historyLimitReason: string | null;
+    /**
+     * Why "covered" may still not mean "complete". Mutable array because this
+     * is compared against the Zod-inferred response type, which is not
+     * readonly.
+     */
+    readonly limitations: Array<{ code: string; detail: string }>;
   } | null;
 }
 
@@ -46,6 +52,9 @@ export function describeFreshness(
           latestSyncedDate: coverage.latestSyncedDate,
           backfillCompleted: coverage.backfillCompleted,
           historyLimitReason: coverage.historyLimitReason,
+          // Copied into a fresh array: the response type is not readonly, and
+          // callers must not be able to mutate the source.
+          limitations: [...(coverage.limitations ?? [])],
         };
 
   // NOT_CONFIGURED only when there is also nothing to report the age of.

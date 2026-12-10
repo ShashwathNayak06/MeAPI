@@ -87,6 +87,7 @@ DATABASE_URL=postgresql://user:pass@localhost:5434/meapi?schema=public
 | `bun run dev` | Dev server with watch reload |
 | `bun run start` | Run once, no watcher |
 | `bun run typecheck` | `tsc --noEmit`, strict |
+| `bun run db:test:setup` | Create/migrate the **test** database (run once) |
 | `bun test` | Whole suite (unit + integration) |
 | `bun run test:unit` | Unit only — no database needed |
 | `bun run db:up` / `db:down` | Start/stop the PostgreSQL container |
@@ -272,13 +273,20 @@ docs/
 ## Testing
 
 ```bash
-bun test              # 160 tests
+bun run db:test:setup   # once, and again after any schema change
+bun test                # 286 tests
 bun run typecheck
 ```
 
-Unit tests need no database. Integration tests use the real one — mocking
+Unit tests need no database. Integration tests use a real PostgreSQL — mocking
 Prisma would only assert that a stub returns what it was told to, and would miss
 middleware ordering, query validity and real status codes.
+
+**Integration tests TRUNCATE tables, so they run against a separate database.**
+`TEST_DATABASE_URL` if you set it, otherwise your `DATABASE_URL` with `_test`
+appended (`meapi` → `meapi_test`). This is not cosmetic: before the split, a
+`bun test` run silently wiped real synced GitHub data mid-session. `bun test`
+never touches the development database now.
 
 Covered deliberately: IST/UTC day boundaries (including a DST zone, to keep the
 generic offset solver honest), invalid/revoked/expired API keys, unauthorized

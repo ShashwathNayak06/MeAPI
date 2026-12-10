@@ -12,8 +12,10 @@ import type { LocalDate } from "../../src/lib/time.ts";
 import { GitHubClient } from "../../src/providers/github/client.ts";
 import { createGitHubProvider } from "../../src/providers/github/provider.ts";
 import { clearRegistryForTesting, registerProvider } from "../../src/providers/registry.ts";
+import { recordLimitation } from "../../src/sync/coverage.ts";
 import { SyncEngine } from "../../src/sync/engine.ts";
 import { loadTestEnv } from "./app.ts";
+import { assertTestDatabase } from "./database-guard.ts";
 import { createGitHubMock, type MockScenario, type MockTransport } from "./github-mock.ts";
 
 export interface SyncHarness {
@@ -69,6 +71,10 @@ export function createSyncHarness(options: HarnessOptions = {}): SyncHarness {
           select: { externalId: true, nameWithOwner: true, isPrivate: true, commitCursor: true },
           orderBy: { pushedAt: "desc" },
         }),
+      onLimitation: async (capability, limitation) => {
+        await recordLimitation(prisma, "GITHUB", capability, limitation).catch(() => undefined);
+      },
+
       readContributedRepoNames: async () => {
         const rows = await prisma.metricSnapshot.findMany({
           where: { provider: "GITHUB", metricKey: "github.contributions.repositories" },
@@ -118,6 +124,11 @@ export function createSyncHarness(options: HarnessOptions = {}): SyncHarness {
  * reset the dependent rows in one statement.
  */
 export async function resetSyncState(prisma: PrismaClient): Promise<void> {
+  // The last line of defence: verify the LIVE connection is the test database
+  // before truncating anything. A config-only check would not survive a test
+  // that builds its own client.
+  await assertTestDatabase(prisma);
+
   await prisma.$executeRawUnsafe(`
     TRUNCATE TABLE
       github_commits,
