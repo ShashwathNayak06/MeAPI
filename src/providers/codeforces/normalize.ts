@@ -265,8 +265,10 @@ export function normalizeSubmission(
         submission.problem.contestId === undefined
           ? null
           : String(submission.problem.contestId),
-      // VERIFIED: user.status never carries a rating. Null here means
-      // "unknown", and the problem_metadata capability fills it in.
+      // Usually present on user.status (207/212 on a real account) but absent
+      // for unrated problems such as `*special` contests. Null means "no
+      // rating", never "difficulty zero"; problem_metadata fills gaps where a
+      // rating does exist.
       ratingValue: submission.problem.rating ?? null,
       tags: submission.problem.tags,
       url: problemUrl(submission.problem),
@@ -335,9 +337,10 @@ export interface CfProblemMetadataRecord {
 /**
  * Difficulty and tags for problems, from `problemset.problems`.
  *
- * Needed as its own pass because `user.status` omits `rating` entirely and can
- * return an empty `tags` array for recent contests - so topic analytics built
- * from submissions alone would be quietly wrong (F5).
+ * A separate pass because `user.status` does not guarantee either field: the
+ * rating is absent for unrated problems and recently-added ones, and `tags`
+ * can come back empty while a contest is fresh. This pass confirms and fills
+ * gaps; it does not overwrite a known rating with null.
  */
 export function normalizeProblemMetadata(
   problems: readonly CfProblem[],

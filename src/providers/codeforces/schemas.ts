@@ -3,9 +3,11 @@
  *
  * Shapes verified against the live API on 2026-12-10. Permissive exactly where
  * Codeforces genuinely varies:
- *   - `problem.rating` is ABSENT from `user.status` submissions (verified) and
- *     present on `problemset.problems`, which is why problem difficulty needs
- *     its own capability rather than being read off a submission.
+ *   - `problem.rating` is OPTIONAL on `user.status`. Measured on a real
+ *     account: 207 of 212 submissions carried it. It is absent for genuinely
+ *     unrated problems (e.g. `*special` April-Fools contests) and for problems
+ *     Codeforces has not yet rated. `problemset.problems` is the fallback and
+ *     the confirmation source - not the only source.
  *   - `problem.tags` can be an empty array while a contest is recent.
  *   - `contestId` is absent for gym/practice problems outside a contest.
  */
@@ -56,7 +58,11 @@ export const CfProblemSchema = z.object({
   name: z.string(),
   type: z.string(),
   points: z.number().optional(),
-  /** Difficulty. Present on problemset.problems, NOT on user.status. */
+  /**
+   * Difficulty. Usually present on BOTH problemset.problems and user.status,
+   * but optional on each: an unrated problem has no rating at all, and that
+   * must stay null rather than becoming 0.
+   */
   rating: z.number().int().optional(),
   tags: z.array(z.string()).default([]),
 });

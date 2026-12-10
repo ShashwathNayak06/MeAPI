@@ -140,7 +140,7 @@ describe("normalisation", () => {
     expect(record.rank).toBeNull();
   });
 
-  test("submission rating is null because user.status never carries it", () => {
+  test("a submission whose problem has no rating yields null, not 0", () => {
     const submission = {
       id: 1,
       contestId: 1800,
@@ -150,9 +150,19 @@ describe("normalisation", () => {
       programmingLanguage: "C++20 (GCC 13)",
       verdict: "OK",
     };
+    // user.status USUALLY includes problem.rating (207/212 on a real
+    // account), but omits it for genuinely unrated problems. Absent must
+    // become null - never 0, which would assert a difficulty of zero.
     const record = normalizeSubmission(submission, "Asia/Kolkata");
     expect(record.problem.ratingValue).toBeNull();
     expect(record.problem.tags).toEqual(["dp"]);
+
+    // And when it IS present, it is carried through.
+    const rated = normalizeSubmission(
+      { ...submission, problem: { ...submission.problem, rating: 1300 } },
+      "Asia/Kolkata",
+    );
+    expect(rated.problem.ratingValue).toBe(1300);
   });
 
   test("submissions bucket into IST local dates", () => {
@@ -359,6 +369,51 @@ describe("synchronisation", () => {
       "profile",
       "submissions",
     ]);
+  });
+
+  test("the problemset is NOT re-downloaded on a routine incremental sync", async () => {
+    // problemset.problems is a single multi-megabyte response covering the
+    // whole archive. Re-downloading it every routine sync is pure waste, so a
+    // fresh cached copy short-circuits the capability.
+    const start = shared.mock.countCalls("problemset.problems");
+    await fullSync();
+    const afterBackfill = shared.mock.countCalls("problemset.problems");
+    expect(afterBackfill - start).toBe(1);
+
+    await shared.engine.run({
+      provider: "CODEFORCES",
+      mode: "INCREMENTAL",
+      trigger: "SCHEDULED",
+    });
+    // No additional call: the incremental run skipped it.
+    expect(shared.mock.countCalls("problemset.problems") - afterBackfill).toBe(0);
+  });
+
+  test("a FULL_BACKFILL always refetches the problemset", async () => {
+    // The documented way to force a refresh when ratings or tags have changed.
+    const start = shared.mock.countCalls("problemset.problems");
+    await fullSync();
+    await fullSync();
+    expect(shared.mock.countCalls("problemset.problems") - start).toBe(2);
+  });
+
+  test("an expired cache refetches on an incremental sync", async () => {
+    await fullSync();
+    // Age the cursor past the TTL.
+    await prisma.providerCoverage.update({
+      where: {
+        provider_capability: { provider: "CODEFORCES", capability: "problem_metadata" },
+      },
+      data: { cursor: new Date(Date.now() - 30 * 86_400_000).toISOString() },
+    });
+
+    const before = shared.mock.countCalls("problemset.problems");
+    await shared.engine.run({
+      provider: "CODEFORCES",
+      mode: "INCREMENTAL",
+      trigger: "SCHEDULED",
+    });
+    expect(shared.mock.countCalls("problemset.problems")).toBe(before + 1);
   });
 
   test("problem metadata declares that ratings are current, not historical", async () => {

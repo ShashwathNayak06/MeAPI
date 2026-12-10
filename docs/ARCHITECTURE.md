@@ -1,12 +1,13 @@
 # MeAPI — Architecture
 
-Status: **Phases 1–2 implemented.** The application skeleton, database,
-authentication, health and documentation are in place and verified. No provider
-integrations exist yet — those are Phase 3 onwards, and the API reports their
-absence honestly rather than returning zeros.
+Status: **Phases 1–3.1 and the Codeforces half of Phase 4 implemented.**
+GitHub and Codeforces both synchronise live data on one shared engine. LeetCode
+and WakaTime are pending; the API reports unconfigured providers honestly
+rather than returning zeros.
 
-Section 10 records the Phase 2 requirement review and the schema changes it
-caused (D16–D19).
+Section 10 records the Phase 2 requirement review (D16–D19), section 11 the
+Phase 3 GitHub findings (F15–F20, D20–D23), and section 12 Codeforces
+(F21–F24, D24–D26).
 
 MeAPI is long-lived personal data infrastructure: a single-user service that
 pulls activity from external developer platforms, normalizes it, stores it
@@ -28,7 +29,7 @@ come first.
 | F2 | GitHub REST: 5,000 req/hr authenticated; secondary limits of 100 concurrent requests and 900 points/min. Quota is reported via `x-ratelimit-remaining` / `x-ratelimit-reset`. | The HTTP client reads those headers and self-throttles; it never relies on catching 403s. |
 | F3 | GitHub's contribution calendar is **not** the same number as commits we can fetch. It includes issues, PRs, reviews, and a `restrictedContributionsCount` for private repos; it excludes commits outside the default branch. | Contributions and commits are stored in **separate tables** and never derived from one another (D5). |
 | F4 | Codeforces API is public, needs no auth, and returns `{"status":"OK","result":[...]}`. Verified `user.info`, `user.rating`, `user.status` live. | Normalization unwraps the envelope and treats `status != "OK"` as a provider error. |
-| F5 | Codeforces exposes **no global problem id** — a problem is identified by `contestId` + `index`. Verified that `user.status` submissions can carry an **empty `tags` array**, while `problemset.problems` returns full tags and difficulty. | Problem identity is `"<contestId>-<index>"`; tags/difficulty are seeded from `problemset.problems`, not from submissions (D4). |
+| F5 | Codeforces exposes **no global problem id** — a problem is identified by `contestId` + `index`. Verified that `user.status` submissions can carry an **empty `tags` array** on a recent contest. | Problem identity is `"<contestId>-<index>"` (D24). **Superseded in part by F22:** the original wording implied difficulty is available *only* from `problemset.problems`, which measurement disproved — `user.status` carried a rating on 207 of 212 real submissions. The enrichment pass is a gap-filler, not the sole source. |
 | F6 | LeetCode has **no official, documented public API**. The unofficial `https://leetcode.com/graphql` endpoint answered `matchedUser.submitStatsGlobal`, `languageProblemCount`, `tagProblemCounts`, `userCalendar`, `recentAcSubmissionList` and `userContestRanking` without auth. | Entire LeetCode integration sits behind an adapter with a capability map. It is the one provider expected to break. |
 | F7 | LeetCode returns **`null`** for `userContestRanking` when the user never entered a contest — not zeros. | Adapters propagate "unavailable" as `null`, never as `0`. The API reports absent data as absent. |
 | F8 | LeetCode's `submitStatsGlobal.acSubmissionNum` has both `count` (unique problems accepted) and `submissions` (accepted submission count). | These are different metrics and are surfaced under different names (see METRICS.md). |
@@ -682,3 +683,58 @@ index.
 - **`sync_logs` are buffered and flushed at the end of a capability**, so a long
   backfill shows no log rows mid-run. Live progress is visible in the console
   log and in the row counts, not in `sync_logs`.
+
+---
+
+## 12. Phase 4: Codeforces
+
+### Newly verified external API facts
+
+| # | Finding | Consequence |
+|---|---------|-------------|
+| F21 | Codeforces answers `{"status":"OK","result":...}` or `{"status":"FAILED","comment":"..."}`, and **FAILED arrives with HTTP 200**. There is no error code - only free-text `comment`. | The client inspects the envelope, never just the transport. Comments are classified: "not found" is terminal, "limit exceeded" retries, anything unrecognised stays retryable so a new phrasing cannot permanently fail a sync. |
+| F22 | `problem.rating` is **optional, not absent**, on `user.status`. Measured on the owner's account: **207 of 212** submissions carried it. The 2 distinct problems without one were from a `*special` contest, which Codeforces does not rate. | `problem_metadata` is a gap-filler and confirmation pass, not the only source of difficulty. An earlier draft of this adapter claimed `user.status` "never" carries a rating - that was generalised from a single probe on another account and was wrong. |
+| F23 | Documented limit: no more than one request every two seconds, and an exceeded limit returns a FAILED envelope with **no Retry-After**. | Requests are spaced 2.1s apart proactively. There is no header to back off from, so guessing is the only option and spacing beats being refused. |
+| F24 | `problemset.problems` returns the entire archive - **11,565 problems** on the live call - in one multi-megabyte response, with no filter parameters. | Cached: the capability cursor stores the fetch instant and an INCREMENTAL run skips the download while the copy is younger than `problemsetCacheTtlDays` (7 by default). A FULL_BACKFILL always refetches, which is the documented way to force a refresh. |
+
+### Live synchronisation result
+
+Full backfill of handle `shashwathnayak658`, **10.2 seconds**, every figure
+matching the live API exactly:
+
+| | Stored | Live API |
+|---|---|---|
+| Total submissions | 212 | 212 |
+| Accepted submissions | 122 | 122 |
+| **Unique problems solved** | **118** | **118** |
+| Unique problems attempted | 129 | 129 |
+| Contests | 14 | 14 |
+| Current rating | 853 | 853 |
+| Max rating | 982 | 982 |
+
+The 118-versus-122 difference is the point of keeping them apart: four problems
+were solved more than once. Unsuccessful submissions are retained in full (80
+WRONG_ANSWER, 8 TIME_LIMIT_EXCEEDED, 2 RUNTIME_ERROR) for later analytics, with
+both the normalised enum and Codeforces' raw verdict string.
+
+Coverage spans the **whole accessible history** - submissions from 2026-01-19,
+contests from 2026-01-25 - and is deliberately not bounded by
+`SYNC_BACKFILL_START_DATE`, which applies to GitHub's windowed calendar queries
+rather than to an API that serves a complete list in one call.
+
+### Codeforces-specific decisions
+
+**D24 - problem identity is `"<contestId>-<index>"`.** Codeforces publishes no
+global problem id. Gym and archive problems can have no `contestId` at all;
+those become `"problemset-<index>"` so they still deduplicate instead of
+colliding on a bare index like `"A"`.
+
+**D25 - unrated means null, never zero.** Two of the owner's 129 problems have
+no difficulty, and both stay NULL in the database and in
+`/codeforces/stats.byDifficulty`. Writing 0 would assert a difficulty of zero,
+which is a different claim from "Codeforces has not rated this".
+The same rule applies to an unrated *user*: no `rating` field means null.
+
+**D26 - `problem_metadata` never overwrites a known rating with null.** The
+enrichment pass only writes a rating it actually has, so a problem rated by
+`user.status` is not blanked by a problemset entry that happens to lack one.

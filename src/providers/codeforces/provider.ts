@@ -3,8 +3,9 @@
  *
  * Nothing in src/sync/ changed to add this provider - that was the point of the
  * domain-neutral core. Capability order matters: `submissions` creates the
- * problem rows, and `problem_metadata` then enriches them with difficulty and
- * tags, which `user.status` does not supply (verified F5/F22).
+ * problem rows, and `problem_metadata` then confirms and fills their difficulty
+ * and tags. `user.status` usually carries both, but not always (F22), so the
+ * enrichment pass is a gap-filler rather than the sole source.
  */
 import type { Prisma } from "../../generated/prisma/client.ts";
 import { sanitizeMetadata } from "../../lib/metadata.ts";
@@ -42,6 +43,12 @@ export interface CodeforcesProviderOptions {
   readonly pageSize?: number;
   /** Bounds the problemset enrichment pass in tests. */
   readonly enrichProblems?: boolean;
+  /**
+   * How long a downloaded problemset stays fresh. The response is multiple
+   * megabytes and its contents change rarely, so re-downloading it on every
+   * routine sync is pure waste.
+   */
+  readonly problemsetCacheTtlDays?: number;
   readonly onLimitation?: (capability: string, limitation: Limitation) => Promise<void>;
 }
 
@@ -70,6 +77,7 @@ export function createCodeforcesProvider(
 ): DataProvider {
   const { client, handle, timeZone } = options;
   const pageSize = options.pageSize ?? 1_000;
+  const cacheTtlMs = (options.problemsetCacheTtlDays ?? 7) * 86_400_000;
 
   const limit = async (capability: string, limitation: Limitation): Promise<void> => {
     await options.onLimitation?.(capability, limitation);
@@ -404,6 +412,33 @@ export function createCodeforcesProvider(
       });
 
       if (options.enrichProblems === false) return;
+
+      // CACHE GATE.
+      //
+      // problemset.problems is a single multi-megabyte response covering the
+      // entire Codeforces archive (~10k problems). Downloading it on every
+      // routine sync wastes bandwidth to learn almost nothing: a problem's
+      // rating and tags change rarely, and new problems only matter once the
+      // owner has attempted them.
+      //
+      // So an INCREMENTAL run skips it while the cached copy is fresh. The
+      // capability cursor holds the last fetch instant. A FULL_BACKFILL always
+      // refetches, which is the documented way to force a refresh.
+      if (ctx.mode === "INCREMENTAL" && ctx.cursor !== null) {
+        const lastFetched = Date.parse(ctx.cursor);
+        if (!Number.isNaN(lastFetched)) {
+          const ageMs = ctx.window.end.getTime() - lastFetched;
+          if (ageMs < cacheTtlMs) {
+            const ageDays = Math.floor(ageMs / 86_400_000);
+            ctx.logger.info(
+              "problem_metadata",
+              `skipping problemset download; cached copy is ${ageDays}d old`,
+              { cacheTtlDays: Math.round(cacheTtlMs / 86_400_000) },
+            );
+            return;
+          }
+        }
+      }
       // One request returns the entire problemset. It is large, but it is the
       // ONLY source of problem difficulty - user.status omits `rating`
       // entirely (verified).
@@ -485,7 +520,11 @@ export function createCodeforcesProvider(
       return { created: 0, updated, skipped, failed: 0 };
     },
 
-    nextCursor: () => null,
+    // The cursor IS the cache timestamp. Set only when a batch was actually
+    // fetched, so a skipped run leaves the previous value - and therefore the
+    // previous expiry - untouched.
+    nextCursor: (batch, previous) =>
+      (batch.records?.length ?? 0) > 0 ? new Date().toISOString() : previous,
   };
 
   return {
