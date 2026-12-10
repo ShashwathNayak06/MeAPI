@@ -529,7 +529,13 @@ export class SyncEngine {
             const persisted = await sync.persist(normalized, tx);
             await this.persistActivityEvents(tx, provider, normalized.events);
             await upsertCoverage(tx, provider, capability, {
-              cursor: nextCursor,
+              // Only written when the adapter actually returned one. The
+              // CapabilitySync contract says null means "leave it unchanged",
+              // and passing it through here overwrote the stored watermark
+              // with null instead - so a capability that conditionally has
+              // nothing new to report would silently erase the position it had
+              // already earned. Found by the restart-recovery test.
+              ...(nextCursor !== null ? { cursor: nextCursor } : {}),
               observedFrom: normalized.observedRange?.from ?? null,
               observedTo: normalized.observedRange?.to ?? null,
               ...(sync.historyLimitReason !== undefined
@@ -543,7 +549,8 @@ export class SyncEngine {
           updated += stats.updated;
           skippedRows += stats.skipped;
           failedRows += stats.failed;
-          cursor = nextCursor;
+          // Same rule in memory: null did not clear it, so keep what we had.
+          cursor = nextCursor ?? cursor;
 
           progress.add(stats, rawBatch.items.length);
           await progress.maybeFlush();

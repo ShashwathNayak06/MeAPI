@@ -60,6 +60,7 @@ async function main(): Promise<void> {
     engine,
     logger,
     schedulerEnabled: env.SYNC_SCHEDULER_ENABLED,
+    tickMinutes: env.SYNC_SCHEDULER_TICK_MINUTES,
   });
 
   const { app } = createApp({ env, prisma, logger, syncRunner });

@@ -18,6 +18,7 @@ import { checkLeetCodeConfig, createLeetCodeProvider } from "./leetcode/provider
 import { WakaTimeClient } from "./wakatime/client.ts";
 import { checkWakaTimeConfig, createWakaTimeProvider } from "./wakatime/provider.ts";
 import {
+  clearLimitation,
   recordCoverageGap,
   recordLimitation,
   recordObservationWindowGap,
@@ -292,6 +293,14 @@ function registerWakaTime(options: BootstrapOptions): void {
         await recordLimitation(prisma, "WAKATIME", capability, limitation).catch(
           (error: unknown) => {
             logger.debug("could not record coverage limitation", { capability, error });
+          },
+        );
+      },
+
+      onLimitationCleared: async (capability, code) => {
+        await clearLimitation(prisma, "WAKATIME", capability, code).catch(
+          (error: unknown) => {
+            logger.debug("could not clear coverage limitation", { capability, code, error });
           },
         );
       },

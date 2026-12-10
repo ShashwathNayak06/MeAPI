@@ -27,3 +27,10 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Database dumps. These contain the FULL personal dataset: private repository
+# names and commit messages, hashed API keys, submission history, WakaTime
+# project names. Treat them exactly like .env - never commit one.
+backups/
+*.dump
+*.sql.gz

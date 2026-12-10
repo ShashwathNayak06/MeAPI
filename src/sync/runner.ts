@@ -13,6 +13,7 @@
 import type { PrismaClient } from "../db/client.ts";
 import type { Provider, SyncTrigger } from "../generated/prisma/enums.ts";
 import type { Logger } from "../lib/logger.ts";
+import { resolveEnablement } from "../lib/integration-state.ts";
 import { listProviderKeys } from "../providers/registry.ts";
 import type { ProviderKey } from "../providers/types.ts";
 import type { SyncEngine, SyncRunResult } from "./engine.ts";
@@ -47,6 +48,14 @@ export interface SyncRunnerOptions {
   readonly schedulerEnabled: boolean;
   /** Minutes between scheduler ticks. Each provider's own interval still applies. */
   readonly tickMinutes?: number;
+  /** Injected in tests so "due" can be evaluated at a chosen instant. */
+  readonly now?: () => Date;
+}
+
+/** What one scheduler pass decided, per provider. Returned so it is testable. */
+export interface TickOutcome {
+  readonly dispatched: Array<{ provider: ProviderKey; mode: string }>;
+  readonly skipped: Array<{ provider: ProviderKey; reason: string }>;
 }
 
 export class SyncRunner {
@@ -165,31 +174,98 @@ export class SyncRunner {
     this.options.logger.info("scheduler started", { tickMinutes: this.options.tickMinutes ?? 5 });
   }
 
-  async tick(): Promise<void> {
-    if (this.shuttingDown) return;
-    const now = new Date();
+  /**
+   * One scheduler pass: dispatch every provider that is due.
+   *
+   * Each provider is isolated in its own try/catch. Without that, a single
+   * database hiccup while reading one integration row would throw out of the
+   * loop and silently skip every provider after it in the list - turning one
+   * provider's transient problem into a total scheduling outage, which is
+   * exactly the cross-provider coupling the architecture forbids.
+   */
+  async tick(): Promise<TickOutcome> {
+    const outcome: TickOutcome = { dispatched: [], skipped: [] };
+    if (this.shuttingDown) return outcome;
+    const now = this.options.now?.() ?? new Date();
 
     for (const provider of listProviderKeys()) {
-      if (this.running.has(provider)) continue;
+      try {
+        if (this.running.has(provider)) {
+          // The in-process guard. A manual run already holds this provider, so
+          // the scheduler stands down rather than racing it; the advisory lock
+          // would refuse the second run anyway, but skipping here avoids
+          // creating a job row that exists only to be marked skipped.
+          outcome.skipped.push({ provider, reason: "ALREADY_RUNNING" });
+          continue;
+        }
 
-      const integration = await this.options.prisma.integration.findUnique({
-        where: { provider: provider as Provider },
-      });
-      if (integration === null || !integration.enabled) continue;
+        const integration = await this.options.prisma.integration.findUnique({
+          where: { provider: provider as Provider },
+        });
+        if (integration === null) {
+          outcome.skipped.push({ provider, reason: "NO_INTEGRATION_ROW" });
+          continue;
+        }
 
-      const due =
-        integration.lastSuccessfulSyncAt === null ||
-        now.getTime() - integration.lastSuccessfulSyncAt.getTime() >=
-          integration.syncIntervalMinutes * 60_000;
-      if (!due) continue;
+        // One source of truth for "should this run", shared with /integrations
+        // and the CLI, so a provider the owner disabled cannot be revived by a
+        // scheduler that reasons about enablement differently.
+        const enablement = resolveEnablement({
+          enabled: integration.enabled,
+          configuredAt: integration.configuredAt,
+          disabledByOwnerAt: integration.disabledByOwnerAt,
+          // The registry only holds providers whose credentials were present
+          // at boot, so reaching here means configured.
+          configured: true,
+        });
+        if (!enablement.schedulable) {
+          outcome.skipped.push({ provider, reason: enablement.state });
+          continue;
+        }
 
-      // A provider that has never synced gets a backfill; after that,
-      // incremental runs.
-      const mode =
-        integration.lastSuccessfulSyncAt === null ? "FULL_BACKFILL" : "INCREMENTAL";
-      this.options.logger.info("scheduler dispatching sync", { provider, mode });
-      this.dispatch({ provider, mode, trigger: "SCHEDULED" });
+        // Honour backoff here as well as in the engine. The engine would skip
+        // it, but only after creating a SKIPPED job row - so a provider that
+        // is failing hard would otherwise accumulate one row per tick.
+        if (
+          integration.backoffUntil !== null &&
+          integration.backoffUntil.getTime() > now.getTime()
+        ) {
+          outcome.skipped.push({ provider, reason: "IN_BACKOFF" });
+          continue;
+        }
+
+        const due =
+          integration.lastSuccessfulSyncAt === null ||
+          now.getTime() - integration.lastSuccessfulSyncAt.getTime() >=
+            integration.syncIntervalMinutes * 60_000;
+        if (!due) {
+          outcome.skipped.push({ provider, reason: "NOT_DUE" });
+          continue;
+        }
+
+        // A provider that has never synced gets a backfill; after that,
+        // incremental runs.
+        const mode =
+          integration.lastSuccessfulSyncAt === null ? "FULL_BACKFILL" : "INCREMENTAL";
+        this.options.logger.info("scheduler dispatching sync", {
+          provider,
+          mode,
+          intervalMinutes: integration.syncIntervalMinutes,
+        });
+        const result = this.dispatch({ provider, mode, trigger: "SCHEDULED" });
+        if (result.status === "ACCEPTED") outcome.dispatched.push({ provider, mode });
+        else outcome.skipped.push({ provider, reason: result.skipReason ?? result.status });
+      } catch (error) {
+        // Isolated on purpose: the next provider still gets its turn.
+        this.options.logger.error("scheduler tick failed for one provider", {
+          provider,
+          error,
+        });
+        outcome.skipped.push({ provider, reason: "TICK_ERROR" });
+      }
     }
+
+    return outcome;
   }
 
   /**

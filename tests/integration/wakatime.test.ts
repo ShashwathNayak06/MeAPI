@@ -538,6 +538,56 @@ describe("retention window", () => {
     expect(gaps[0]?.reason).toBe("PLAN_RESTRICTED");
   });
 
+  test("without a known account start, zero days are NOT stored as measurements", async () => {
+    // WakaTime zero-fills any range (F35), so a zero day is only meaningful
+    // inside dates the account could have data for. With no floor to clamp to,
+    // storing it would assert "measured no coding" about a date that may
+    // predate the account entirely. A missing row reads as unknown; a stored 0
+    // does not.
+    const unknown = harness({
+      accountEarliest: null,
+      secondsByDate: { "2026-12-10": 3_600, "2026-12-09": 0, "2026-12-08": 0 },
+      earliestServed: "2026-12-01",
+    });
+    await fullSync(unknown);
+
+    const rows = await prisma.codingDaySummary.findMany({
+      where: { provider: "WAKATIME" },
+      orderBy: { date: "asc" },
+    });
+    // Only the day with real time survives.
+    expect(rows.map((row) => row.date.toISOString().slice(0, 10))).toEqual(["2026-12-10"]);
+    expect(rows[0]?.totalSeconds).toBe(3_600);
+
+    const coverage = await prisma.providerCoverage.findFirstOrThrow({
+      where: { provider: "WAKATIME", capability: "daily_summaries" },
+    });
+    expect(
+      (coverage.limitations as Array<{ code: string }>).map((entry) => entry.code),
+    ).toContain("PROVIDER_ZERO_FILLS_HISTORY");
+  });
+
+  test("with a known account start, zero days ARE stored as measurements", async () => {
+    // The normal case: the floor keeps unmeasurable dates out, so a zero
+    // inside the account's lifetime is a genuine "no coding that day".
+    await fullSync();
+    const zero = await prisma.codingDaySummary.findUnique({
+      where: { provider_date: { provider: "WAKATIME", date: new Date("2026-12-08T00:00:00Z") } },
+    });
+    expect(zero?.totalSeconds).toBe(0);
+  });
+
+  test("the provider never requests dates before the account existed", async () => {
+    const clamped = harness({ accountEarliest: "2026-12-05", earliestServed: "2026-11-01" });
+    await fullSync(clamped);
+    const requested = clamped.mock.requests
+      .filter((request) => request.path.endsWith("/summaries"))
+      .map((request) => request.query["start"] ?? "");
+    expect(requested.length).toBeGreaterThan(0);
+    // Nothing older than the account's own first day is even asked for.
+    for (const start of requested) expect(start >= "2026-12-05").toBe(true);
+  });
+
   test("no gap is claimed when the account start date is unknown", async () => {
     // Without a known account start there is nothing to assert is missing, and
     // an unbounded gap would be unresolvable noise.
@@ -918,5 +968,32 @@ describe("endpoints", () => {
     expect(wakatime.state).toBe("DISABLED_BY_OWNER");
     expect(wakatime.schedulable).toBe(false);
     expect(wakatime.stateReason).toMatch(/disabled by the owner/i);
+  });
+
+  test("/integrations never lets an empty gap list imply complete history", async () => {
+    await fullSync();
+    const key = await createTestKey(prisma, {
+      scopes: ["read:all", "read:system"],
+      name: "wk-gapcaveat",
+    });
+    const { body } = await get("/api/v1/integrations", key.raw);
+    for (const row of body.data) {
+      // Zero recorded gaps is the normal state and proves nothing: a gap is
+      // only recorded where something was DETECTED as missing, and detection
+      // depends on the provider admitting it.
+      expect(row.gapsProveCompleteness).toBe(false);
+    }
+    // And the converse: the real signal lives in the limitations, which say
+    // what is unknowable regardless of how many gaps happen to be recorded.
+    const wakatime = body.data.find((row: any) => row.provider === "WAKATIME");
+    expect(wakatime.freshness.coverage.limitations.map((l: any) => l.code)).toContain(
+      "PROVIDER_ZERO_FILLS_HISTORY",
+    );
+
+    // Codeforces has no recorded gaps here, and that still proves nothing -
+    // which is exactly the inference the flag exists to block.
+    const codeforces = body.data.find((row: any) => row.provider === "CODEFORCES");
+    expect(codeforces.coverageGaps).toEqual([]);
+    expect(codeforces.gapsProveCompleteness).toBe(false);
   });
 });

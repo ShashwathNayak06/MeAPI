@@ -164,7 +164,17 @@ export type LimitationCode =
    * The provider served a figure it is still recomputing, so the value is
    * provisional and will settle on a later sync.
    */
-  | "PROVIDER_STILL_COMPUTING";
+  | "PROVIDER_STILL_COMPUTING"
+  /**
+   * The provider answers successfully with ZERO-FILLED data for ranges it
+   * cannot possibly have data for, instead of refusing or returning nothing.
+   *
+   * The consequence is the important part: for such a provider, neither the
+   * absence of an error nor the absence of recorded coverage gaps is evidence
+   * of historical completeness. A zero is only a measurement inside a range
+   * the account could have produced data for.
+   */
+  | "PROVIDER_ZERO_FILLS_HISTORY";
 
 export interface Limitation {
   readonly code: LimitationCode;
@@ -254,6 +264,46 @@ export async function recordCoverageGap(
       detail: gap.detail ?? null,
     },
   });
+}
+
+/**
+ * Removes one limitation code from a capability's coverage row.
+ *
+ * Most limitations are permanent properties of a provider (LeetCode's 20-entry
+ * cap will not change because we synced again). A few are TRANSIENT, and those
+ * must be withdrawable or they become lies: WakaTime reports
+ * `is_up_to_date: false` while it recomputes an aggregate, and once the figure
+ * settles a caveat saying "this number is provisional" is simply wrong.
+ *
+ * Observed live on 2026-12-10: a summaries request invalidated the account's
+ * all-time aggregate, so the sync captured `is_up_to_date=false (0%)` seconds
+ * after a probe had seen `true (100%)`. Without this, that caveat would have
+ * stayed on the coverage row for ever.
+ *
+ * Done in SQL for the same reason recordLimitation is: two capabilities
+ * finishing at once must not clobber each other's entries.
+ */
+export async function clearLimitation(
+  tx: Pick<Prisma.TransactionClient, "$executeRaw">,
+  provider: Provider,
+  capability: string,
+  code: LimitationCode,
+): Promise<void> {
+  await tx.$executeRaw`
+    UPDATE provider_coverage
+    SET limitations = COALESCE(
+          (
+            SELECT jsonb_agg(entry)
+            FROM jsonb_array_elements(limitations) AS entry
+            WHERE entry ->> 'code' IS DISTINCT FROM ${code}
+          ),
+          '[]'::jsonb
+        ),
+        last_verified_at = now()
+    WHERE provider = ${provider}::"Provider"
+      AND capability = ${capability}
+      AND limitations @> ${`[{"code":"${code}"}]`}::jsonb
+  `;
 }
 
 /**

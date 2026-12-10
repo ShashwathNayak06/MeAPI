@@ -970,3 +970,221 @@ The same bug had a third instance, found while verifying: the seed treated
 `WAKATIME_API_KEY` as configuration, so it reported
 `WAKATIME enabled=true configured=true` for a provider whose adapter could not
 register. It now checks `WAKATIME_OAUTH_TOKEN`.
+
+---
+
+## 15. Phase 4.4: live WakaTime, the scheduler, and data preservation
+
+### Newly verified external API facts
+
+| # | Finding | Consequence |
+|---|---------|-------------|
+| F35 | **WakaTime zero-fills any range rather than refusing it.** A request for `2026-01-01..2026-01-07` on an account created `2026-12-08` returned HTTP 200 and **seven days of `total_seconds: 0`** - not a 402, not an empty array. A 90-day request returned 90 zero days. | This is the most dangerous finding in Phase 4, because the failure is silent and looks like data. The backfill is clamped to the account's own first day (`all_time.range.start_date`), so days the account could not have data for are never requested and never stored. Storing them would assert "the owner did no coding on 2026-01-01" when the truth is "no measurement can exist". A `PROVIDER_ZERO_FILLS_HISTORY` limitation is recorded on every sync, and when the floor is unknown zero-second days are dropped rather than stored (D39). |
+| F36 | `/users/current` returns **no `plan` or `has_premium_features` field at all** - 50+ fields, neither among them. It does return `timezone`, `created_at`, `last_heartbeat_at`. | The plan cannot be determined from the API, so it stays configuration. The adapter writes those two keys only when the provider actually reports them; writing the nulls would overwrite the configured value with "unknown" on every sync. |
+| F37 | `all_time_since_today` flips `is_up_to_date` to **false with `percent_calculated: 0`** after a summaries request, then back to true. Observed within three minutes: probe `true/100`, sync `false/0`, re-probe `true/100` three times. | A summaries request invalidates the account's cached aggregate. The `PROVIDER_STILL_COMPUTING` limitation is therefore **transient**, and limitations needed a way to be withdrawn - see D40. |
+| F38 | Day boundaries are exactly the IST seam: for `date: 2026-12-10`, `range.start` is `2026-12-09T18:30:00Z` and `range.end` is `2026-12-10T18:29:59Z`, with `timezone: "Asia/Kolkata"`. | Confirms the alignment this project assumes, and the stored `range_start`/`range_end` prove it per row rather than relying on it. |
+
+### Live WakaTime synchronisation result
+
+Account `Anonymous User`, created **2026-12-08T13:55:18Z**, timezone
+**Asia/Kolkata** (matching `APP_TIMEZONE`, so no mismatch limitation).
+
+**The account has never received a heartbeat.** `last_heartbeat_at` is null and
+`all_time.total_seconds` is 0, so every stored figure is a genuine zero. That is
+a legitimate and useful result - it exercises precisely the distinction
+requirement 4 is about:
+
+| | Value |
+|---|---|
+| Daily summary rows | **3** (2026-12-08, 09, 10) |
+| Days with activity | **0** |
+| Days with a MEASURED zero | **3** |
+| Total coding seconds | 0 (matches `all_time.total_seconds`) |
+| Breakdown rows | 0 (nothing to decompose) |
+| Activity events | 0 (a zero day projects no event) |
+| Language / editor distribution | empty - correctly, not "unknown" |
+| Measured accessible window | **3 days**, 2026-12-08..2026-12-10 |
+| Coverage | 2026-12-08 → 2026-12-10 |
+| Coverage gaps | 0 |
+| Full backfill duration | **3.0 s** (first run, `created=3`) |
+| Repeat sync duration | 2.2-5.5 s, `created=0`, `skipped=3` |
+
+A 90-day `FULL_BACKFILL` stored **3** rows, not 90. That is the F35 clamp
+working: the other 87 days would have arrived as zero-filled and been stored as
+fabricated measurements.
+
+Idempotency: three consecutive syncs left row counts, revision counts and
+breakdown counts byte-identical.
+
+**What could NOT be verified live:** the revision path (D33) and the breakdown
+dimensions. Both need actual coding activity, and this account has none. They
+are covered by the offline suite - `a revised day REPLACES its value and records
+the revision`, `a revised day's breakdowns are replaced, not accumulated`, and
+`each breakdown endpoint decomposes the same total` - but they have not been
+exercised against the live API, and that is remaining debt rather than a
+verified result.
+
+### New decisions
+
+**D39 - a zero is only a measurement if it can be attributed.** The floor from
+F35 is load-bearing, so its absence must be safe rather than silently
+destructive. When the account's first-data date is unknown, the adapter drops
+zero-second days instead of storing them: a missing row reads as "unknown",
+while a stored 0 reads as "measured no activity". Carried from `fetch` to
+`normalize` on `RawBatch.meta`, so the rule stays pure and testable.
+
+**D40 - a transient limitation must be withdrawable.** Most limitations are
+permanent properties of a provider; LeetCode's 20-entry cap will not change
+because we synced again. F37 produced the first transient one, and
+`recordLimitation` could only ever add. `clearLimitation()` removes a code in
+SQL (same concurrency reasoning as recording one), and the WakaTime `all_time`
+capability withdraws `PROVIDER_STILL_COMPUTING` once `is_up_to_date` is true.
+Without it, a caveat saying "this figure is provisional" would have outlived the
+figure settling - a statement that is simply false.
+
+**D41 - per-provider sync intervals, in the environment.** Each is independent
+because the providers have different cadences and different costs:
+
+| Provider | Interval | Why |
+|---|---|---|
+| GitHub | 60 min | ~60-80 requests per sync against a 5000/hour budget. |
+| Codeforces | 120 min | Documented 1 request / 2 s; a sync is a handful of calls, and the multi-megabyte problemset is cached 7 days so routine syncs never fetch it. |
+| LeetCode | **30 min** | Not a freshness preference - a **data-loss boundary**. `recentAcSubmissionList` serves at most 20 accepted submissions with no cursor, so solving more than 20 between two syncs loses the overflow permanently. The previous 720 minutes needed under two solves an hour to start dropping records. |
+| WakaTime | 60 min | ~3-5 requests per sync against "fewer than 10 requests per second over any 5 minute period", and the 7-day overlap re-read means an hourly miss loses nothing. |
+
+`SYNC_SCHEDULER_TICK_MINUTES` (default 5) bounds how precisely an interval is
+honoured; it is not itself an interval. The seed writes the interval on every
+run, because it is configuration - leaving it out of the update branch would let
+the documented default and the stored value drift apart while the scheduler
+quietly used the old one.
+
+### Scheduler verification
+
+Verified twice: 23 offline tests for the decision logic, and one **live tick
+against the real registry and the real providers**.
+
+| Behaviour | Result |
+|---|---|
+| Scheduled sync actually executes | GitHub, Codeforces and LeetCode dispatched and ran (`SUCCESS`, 49.8 s wall); WakaTime correctly `NOT_DUE` 10 minutes into a 60-minute interval |
+| Interval boundary | fires at exactly the interval, not at interval-1 |
+| First run is a backfill, later runs incremental | verified both offline and live (all three live runs `INCREMENTAL`) |
+| Disabled providers not synchronised | `DISABLED_BY_OWNER` skipped with no job row and no fetch |
+| One failure does not stop the others | a failing provider is `FAILED` while its siblings are `SUCCESS` in the same tick |
+| Manual vs scheduled overlap | a tick during a manual run skips `ALREADY_RUNNING`; live tick 2 skipped all three in-flight providers |
+| Two runners (two processes) | the second is refused by the Postgres advisory lock and reports `SKIPPED` |
+| Restart does not corrupt state | an orphaned `RUNNING` row is reconciled to `FAILED`/`ABANDONED` with its earned counters intact; the committed cursor survives |
+| Graceful shutdown | aborts in-flight runs, waits, leaves **0** `RUNNING` rows; refuses new dispatches |
+| Backoff | a failing provider is skipped `IN_BACKOFF` instead of accumulating one job row per tick |
+
+Three real defects were found while writing those tests:
+
+1. **The engine violated its own cursor contract.** `CapabilitySync.nextCursor`
+   documents "null to leave it unchanged", but the engine always wrote the
+   returned value - so null *erased* a stored watermark. No current capability
+   returns null after having set one, so nothing was lost in practice, but a
+   future capability that conditionally returned null would have silently reset
+   its position. Now only a non-null cursor is written.
+2. **A tick was not isolated per provider.** One database error reading one
+   integration row would throw out of the loop and skip every provider after it
+   in the list - one provider's transient problem becoming a total scheduling
+   outage. Each provider now has its own `try`/`catch`.
+3. **The tick reasoned about enablement differently from everything else.** It
+   checked `integration.enabled` directly, so a provider the owner disabled
+   could in principle be revived by a code path that did not know about
+   `disabled_by_owner_at`. It now calls the same `resolveEnablement()` as
+   `/integrations` and the CLI.
+
+A fourth was in the test harness rather than the code, and is worth recording
+because it looks exactly like a bug: the backoff uses **full jitter**
+(`random() * capped`), so a harness passing `random: () => 0` collapses every
+delay to zero and makes the scheduler's backoff check appear broken.
+
+### Two further defects found by live verification
+
+**The seed destroyed adapter-written state.** `integrations.settings` holds two
+different things - static configuration from the seed, and facts the adapters
+write during a sync - and the seed's update branch replaced the whole JSON
+object. That deleted `accountEarliestDate`, which is the F35 floor. A
+`db:seed` therefore armed the exact failure F35 describes: the next backfill
+would have walked back 90 days and stored 90 fabricated zeros. The seed now
+merges, with seed keys winning on conflict.
+
+**The WakaTime adapter did the same thing.** Its `profile` persist also replaced
+`settings` wholesale. That only kept working because `all_time` happens to run
+after `profile` in the same sync and rewrote the key. It now merges too, which
+removes the dependency on capability ordering entirely. D39 exists so that even
+if both merges regress, the consequence is missing rows rather than invented
+ones.
+
+### Zero recorded coverage gaps does NOT mean complete history
+
+Stated as data, not only prose: every `/integrations` entry carries
+`gapsProveCompleteness: false`.
+
+A coverage gap is recorded where something was **detected** as missing, and
+detection depends on the provider admitting it. Each of the four fails to admit
+it in a different way:
+
+| Provider | Why an empty gap list proves nothing |
+|---|---|
+| WakaTime | Answers HTTP 200 with zero-filled days for dates before the account existed (F35). Nothing to detect. |
+| LeetCode | Never serves more than 20 recent accepted submissions, and no rejected ones. Anything older at first sync was never visible. |
+| GitHub | Aggregates private activity into a count without itemising it (`PRIVATE_ACTIVITY_NOT_ITEMISED`), and commits are read from the default branch only. |
+| Codeforces | Serves full history, but `problemset.problems` is cached, so problem metadata can lag. |
+
+The fields that actually answer "what is held" are
+`freshness.coverage.earliestSyncedDate`, `backfillCompleted`, and
+`freshness.coverage.limitations`. The last of those was being **dropped
+entirely** by `/integrations` until this phase - the one endpoint an operator
+reads to find out what the data does not cover was omitting the machine-readable
+reasons and leaving an empty gap list as the only thing to look at. Limitations
+are now aggregated across capabilities and deduplicated by code.
+
+### Live cross-provider verification
+
+Every comparable metric checked against the live API on 2026-12-10:
+
+| Provider | Metrics compared | Result |
+|---|---|---|
+| GitHub | repositories, 90-day calendar total | **match** (55 = 55, 85 = 85) |
+| Codeforces | total/accepted submissions, unique solved, contests, current/max rating | **6/6 match** |
+| LeetCode | lifetime solved, accepted and total submissions, global ranking, contest rating, contests attended | **6/6 match** |
+| WakaTime | all-time seconds, day rows, per-day seconds, timezone, earliest date | **8/8 match** |
+
+Two apparent mismatches were defects in the verification query, not the data,
+and both are worth recording because they are easy traps:
+
+- **Repositories 55 vs 40.** The adapter queries
+  `affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]` deliberately,
+  because a user's contributions are not confined to repositories they own
+  (a Phase 3 requirement). Comparing against owner-only returns 40. With
+  matching affiliations: 55 = 55.
+- **Calendar total 7 vs 85.** `github.contributions.calendar_total` is
+  snapshotted per day, so reading the newest row returns *today's* 7
+  contributions, not the window total. Summing the 92 stored contribution-day
+  rows gives 85, which is what the live calendar reports for the same window.
+
+### Cross-provider privacy boundaries
+
+| Check | Result |
+|---|---|
+| A `read:github` key against the other three providers' endpoints | 403, 403, 403 |
+| A `read:wakatime` key against the other three | 403, 403, 403 |
+| 14 private repository names across 8 endpoints with `read:github` but not `read:github:private` | **0 occurrences** |
+| The same 14 names unauthenticated | **0 occurrences** |
+| `/wakatime/projects` without `read:wakatime:projects` | 403 |
+| `/wakatime/stats` without it | project names withheld, `projectsWithheldReason` set, durations still served |
+| WakaTime account email (served by the API) | never stored |
+
+### Fractional rating serialisation
+
+From the one shared `DECIMAL(10,3)` column, as real JSON numbers - not strings,
+not Prisma `Decimal` wrapper objects:
+
+```
+/leetcode/contests     1448.625  1486.357  1456  1478.888  1435.121
+/codeforces/rating-history   377 -> 632 -> 775   (change 377, 255, 143)
+```
+
+LeetCode's fractions survive exactly and agree with
+`leetcode.contest.rating` (1435.121); Codeforces' integers render as integers.

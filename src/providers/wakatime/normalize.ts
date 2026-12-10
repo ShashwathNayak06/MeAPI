@@ -236,8 +236,29 @@ export function normalizeDay(day: WakaSummaryDay): WakaDayRecord {
   };
 }
 
-export function normalizeSummaries(payload: WakaSummariesPayload): WakaDayRecord[] {
-  return payload.data.map(normalizeDay);
+/**
+ * Whether a zero-second day from this payload can be trusted as a measurement.
+ *
+ * WakaTime answers HTTP 200 with zero-filled days for ANY range, including
+ * dates before the account existed (F35). A zero is therefore only meaningful
+ * inside a range the account could have produced data for - which is why the
+ * backfill clamps to the account's own first day.
+ *
+ * When that floor is unknown, the clamp cannot be applied, and a zero day
+ * becomes unattributable: it might mean "no coding" or "no account yet". The
+ * honest move is then to drop it rather than store a fabricated measurement,
+ * because a missing row reads as "unknown" while a stored 0 reads as "measured
+ * no activity" (requirement 4).
+ */
+export function normalizeSummaries(
+  payload: WakaSummariesPayload,
+  options: { trustZeroDays?: boolean } = {},
+): WakaDayRecord[] {
+  const records = payload.data.map(normalizeDay);
+  if (options.trustZeroDays === false) {
+    return records.filter((record) => record.totalSeconds > 0);
+  }
+  return records;
 }
 
 /**
@@ -274,8 +295,11 @@ export function dayToEvent(record: WakaDayRecord): NormalizedEvent | null {
   };
 }
 
-export function normalizeSummariesBatch(payload: WakaSummariesPayload): NormalizedBatch {
-  const records = normalizeSummaries(payload);
+export function normalizeSummariesBatch(
+  payload: WakaSummariesPayload,
+  options: { trustZeroDays?: boolean } = {},
+): NormalizedBatch {
+  const records = normalizeSummaries(payload, options);
   const dates = records.map((record) => record.date).sort();
   return {
     capability: "daily_summaries",

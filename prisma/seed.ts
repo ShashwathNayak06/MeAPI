@@ -32,7 +32,7 @@ const providerSeeds: readonly ProviderSeed[] = [
     provider: "GITHUB",
     externalUsername: env.GITHUB_USERNAME,
     displayLabel: "GitHub",
-    syncIntervalMinutes: 360,
+    syncIntervalMinutes: env.GITHUB_SYNC_INTERVAL_MINUTES,
     configured: env.GITHUB_USERNAME !== undefined && env.GITHUB_TOKEN !== undefined,
     settings: {
       // Agreed in Phase 1 (R2): private repository activity is synced but
@@ -46,7 +46,7 @@ const providerSeeds: readonly ProviderSeed[] = [
     provider: "LEETCODE",
     externalUsername: env.LEETCODE_USERNAME,
     displayLabel: "LeetCode",
-    syncIntervalMinutes: 720,
+    syncIntervalMinutes: env.LEETCODE_SYNC_INTERVAL_MINUTES,
     configured: env.LEETCODE_USERNAME !== undefined,
     settings: {
       // Verified in Phase 1 (F9): there is no submission history endpoint, so
@@ -58,7 +58,7 @@ const providerSeeds: readonly ProviderSeed[] = [
     provider: "CODEFORCES",
     externalUsername: env.CODEFORCES_HANDLE,
     displayLabel: "Codeforces",
-    syncIntervalMinutes: 720,
+    syncIntervalMinutes: env.CODEFORCES_SYNC_INTERVAL_MINUTES,
     configured: env.CODEFORCES_HANDLE !== undefined,
     settings: {
       // Verified in Phase 1 (F5): tags are reliable on problemset.problems,
@@ -70,7 +70,7 @@ const providerSeeds: readonly ProviderSeed[] = [
     provider: "WAKATIME",
     externalUsername: undefined,
     displayLabel: "WakaTime",
-    syncIntervalMinutes: 360,
+    syncIntervalMinutes: env.WAKATIME_SYNC_INTERVAL_MINUTES,
     // The OAuth token, NOT the plugin API key: the REST API refuses API keys
     // outright (F30), so their presence is not configuration. Marking this
     // provider configured from the API key is what made the seed report
@@ -114,7 +114,12 @@ async function main(): Promise<void> {
     // timestamp records the DECISION instead of guessing at it from history.
     const existing = await prisma.integration.findUnique({
       where: { provider: seed.provider },
-      select: { enabled: true, configuredAt: true, disabledByOwnerAt: true },
+      select: {
+        enabled: true,
+        configuredAt: true,
+        disabledByOwnerAt: true,
+        settings: true,
+      },
     });
     const adoptAsNewlyConfigured =
       seed.configured &&
@@ -146,7 +151,27 @@ async function main(): Promise<void> {
           ? { configuredAt: new Date() }
           : {}),
         displayLabel: seed.displayLabel,
-        settings: seed.settings,
+        // Configuration, not runtime state: a changed env var must take
+        // effect on re-seed, or the documented default and the stored value
+        // drift apart and the scheduler quietly uses the old one.
+        syncIntervalMinutes: seed.syncIntervalMinutes,
+        // MERGED, never replaced.
+        //
+        // `settings` holds two different things: static configuration from
+        // this file, and facts the adapters themselves write during a sync.
+        // Replacing the whole object destroyed the second kind - and one of
+        // those keys is load-bearing. WakaTime stores `accountEarliestDate`
+        // there, which is the floor that stops the backfill walking into dates
+        // before the account existed; WakaTime answers HTTP 200 with
+        // zero-filled days for any range, so losing that floor would store 90
+        // days of fabricated "measured zero coding activity" (F35).
+        //
+        // Seed keys win on conflict, because they are the configuration; every
+        // other key is left exactly as the adapter wrote it.
+        settings: {
+          ...((existing?.settings ?? {}) as Record<string, string | number | boolean>),
+          ...seed.settings,
+        },
       },
       create: {
         provider: seed.provider,

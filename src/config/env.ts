@@ -98,6 +98,42 @@ export const EnvSchema = z.object({
   WAKATIME_SUMMARY_CHUNK_DAYS: z.coerce.number().int().min(1).max(180).default(7),
 
   SYNC_SCHEDULER_ENABLED: booleanish.default(false),
+  /**
+   * Minutes between scheduler ticks.
+   *
+   * This bounds how precisely a provider interval can be honoured: with a
+   * 5-minute tick, a 30-minute interval fires between 30 and 35 minutes after
+   * the last success. It is not itself a sync interval.
+   */
+  SYNC_SCHEDULER_TICK_MINUTES: z.coerce.number().int().min(1).max(1440).default(5),
+
+  /**
+   * Per-provider sync intervals, in minutes.
+   *
+   * Each is independent because the providers have genuinely different
+   * cadences and genuinely different costs:
+   *
+   *   GitHub 60      - ~60-80 requests per sync against a 5000/hour budget.
+   *   Codeforces 120 - documented 1 request / 2 seconds; a sync is a handful
+   *                    of calls, and the multi-megabyte problemset is cached
+   *                    for 7 days so routine syncs never download it.
+   *   LeetCode 30    - the important one. `recentAcSubmissionList` exposes at
+   *                    most 20 ACCEPTED submissions with no cursor, so the
+   *                    interval is not a freshness preference, it is a DATA
+   *                    LOSS boundary: solve more than 20 problems between two
+   *                    syncs and the overflow is unrecoverable for ever. At
+   *                    720 minutes that needed under two solves an hour. 30
+   *                    minutes costs ~5 requests spaced 1.2s apart, 48 times
+   *                    a day, which is modest for an undocumented endpoint.
+   *   WakaTime 60    - ~3-5 requests per sync against documented guidance of
+   *                    "fewer than 10 requests per second over any 5 minute
+   *                    period". Hourly is far inside that, and the 7-day
+   *                    overlap re-read means an hourly miss loses nothing.
+   */
+  GITHUB_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(43_200).default(60),
+  CODEFORCES_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(43_200).default(120),
+  LEETCODE_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(43_200).default(30),
+  WAKATIME_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(43_200).default(60),
   SYNC_BACKFILL_START_DATE: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD")

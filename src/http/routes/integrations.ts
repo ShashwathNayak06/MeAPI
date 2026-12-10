@@ -15,8 +15,24 @@ import { capabilitiesFor } from "../../providers/registry.ts";
 import type { ProviderKey } from "../../providers/types.ts";
 import { requireScope } from "../middleware/auth.ts";
 import { buildMeta } from "../meta.ts";
+import { parseLimitations } from "../provider-freshness.ts";
 import { envelope, ErrorSchema, IntegrationSchema } from "../schemas/common.ts";
 import type { AppDeps, AppEnv } from "../types.ts";
+
+/** First occurrence of each limitation code wins; order is preserved. */
+function dedupeLimitations(
+  entries: ReadonlyArray<{ code: string; detail: string }>,
+): Array<{ code: string; detail: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ code: string; detail: string }> = [];
+  for (const entry of entries) {
+    if (seen.has(entry.code)) continue;
+    seen.add(entry.code);
+    out.push(entry);
+  }
+  return out;
+}
+
 
 const ALL_PROVIDERS: readonly ProviderKey[] = [
   "GITHUB",
@@ -110,6 +126,14 @@ export function integrationRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
               historyLimitReason:
                 coverages.find((candidate) => candidate.historyLimitReason !== null)
                   ?.historyLimitReason ?? null,
+              // Aggregated across capabilities, deduplicated by code. This
+              // endpoint was dropping them entirely, which is the worst place
+              // to drop them: it is the overview an operator reads to find out
+              // what the data does NOT cover, and without these the empty gap
+              // list was the only thing left to look at.
+              limitations: dedupeLimitations(
+                coverages.flatMap((candidate) => parseLimitations(candidate.limitations)),
+              ),
             },
         now,
       );
@@ -134,6 +158,9 @@ export function integrationRoutes(deps: AppDeps): OpenAPIHono<AppEnv> {
         // Empty until an adapter is registered in Phase 3/4.
         capabilities: [...capabilitiesFor(provider)],
         freshness,
+        // Never true. Stated as data, not prose, so a consumer cannot read an
+        // empty gap list as a completeness guarantee.
+        gapsProveCompleteness: false as const,
         coverageGaps: gapRows
           .filter((gap) => gap.provider === provider)
           .map((gap) => ({

@@ -46,7 +46,7 @@ import {
   type LocalDate,
 } from "../../lib/time.ts";
 import { ProviderError } from "../../sync/backoff.ts";
-import type { Limitation } from "../../sync/coverage.ts";
+import type { Limitation, LimitationCode } from "../../sync/coverage.ts";
 import type {
   CapabilitySync,
   ConfigStatus,
@@ -81,6 +81,11 @@ export interface WakaTimeProviderOptions {
   /** Days per summaries request. */
   readonly chunkDays: number;
   readonly onLimitation?: (capability: string, limitation: Limitation) => Promise<void>;
+  /** Withdraws a limitation whose condition no longer holds. */
+  readonly onLimitationCleared?: (
+    capability: string,
+    code: LimitationCode,
+  ) => Promise<void>;
   /**
    * Records the stretch that `all_time` says exists but the plan will not
    * serve. Called with the measured boundary, not a guessed retention period.
@@ -244,11 +249,26 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
       if (record === undefined) return { created: 0, updated: 0, skipped: 0, failed: 0 };
       const db = tx as Tx;
 
+      // MERGED into whatever is already there, never replacing it.
+      //
+      // `settings` is shared between static configuration (written by the
+      // seed) and facts the adapters write. Replacing the object wiped the
+      // other kind - including `accountEarliestDate`, which all_time writes
+      // and which is the floor that keeps zero-filled pre-account days out of
+      // the database (F35). That only kept working because all_time happens to
+      // run after profile in the same sync; a merge removes the dependency on
+      // capability ordering entirely.
+      const current = await db.integration.findUnique({
+        where: { provider: "WAKATIME" },
+        select: { settings: true },
+      });
+
       await db.integration.update({
         where: { provider: "WAKATIME" },
         data: {
           externalUsername: record.username ?? record.displayName,
           settings: sanitizeMetadata({
+            ...((current?.settings ?? {}) as Record<string, unknown>),
             displayName: record.displayName,
             fullName: record.fullName,
             website: record.website,
@@ -260,8 +280,14 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
             accountCreatedAt: record.createdAt?.toISOString() ?? null,
             lastHeartbeatAt: record.lastHeartbeatAt?.toISOString() ?? null,
             lastPluginName: record.lastPluginName,
-            plan: record.plan,
-            hasPremiumFeatures: record.hasPremiumFeatures,
+            // Written only when the provider actually reports them. Measured
+            // live: /users/current returns NO `plan` or `has_premium_features`
+            // field at all, so writing the resulting nulls would overwrite the
+            // configured value with "unknown" on every single sync.
+            ...(record.plan !== null ? { plan: record.plan } : {}),
+            ...(record.hasPremiumFeatures !== null
+              ? { hasPremiumFeatures: record.hasPremiumFeatures }
+              : {}),
           }).value as Prisma.InputJsonValue,
         },
       });
@@ -279,6 +305,10 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const allTimeSync: CapabilitySync<WakaAllTimeRecord> = {
     capability: "all_time",
+    // The figure describes the account's own lifetime, not the window we asked
+    // for, so coverage must widen over what the provider reports rather than
+    // over the request.
+    coversRequestedWindow: false,
     historyLimitReason:
       "A single lifetime total with no history endpoint. On the free plan " +
       "WakaTime recomputes ranges of a year or more on first request, so an " +
@@ -290,8 +320,10 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
       const record = normalizeAllTime(parsed);
 
       if (record.isUpToDate === false) {
-        // Documented free-plan behaviour. Not a failure, but the number is
-        // provisional and saying so beats presenting it as settled.
+        // Documented free-plan behaviour, and observed live: a summaries
+        // request invalidates the aggregate, so this flips to false and back.
+        // Not a failure, but the number is provisional and saying so beats
+        // presenting it as settled.
         await limit("all_time", {
           code: "PROVIDER_STILL_COMPUTING",
           detail:
@@ -301,6 +333,10 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
               : ` (${record.percentCalculated}% calculated)`) +
             `. The lifetime total is provisional and will settle on a later sync.`,
         });
+      } else if (record.isUpToDate === true) {
+        // Withdraw it. A transient caveat left behind becomes a false
+        // statement about a figure that has since settled.
+        await options.onLimitationCleared?.("all_time", "PROVIDER_STILL_COMPUTING");
       }
 
       yield {
@@ -371,6 +407,13 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
   // -------------------------------------------------------------------------
   const summariesSync: CapabilitySync<WakaSummariesPayload> = {
     capability: "daily_summaries",
+    // CRITICAL, and found by the live run: the walk is clamped to the account's
+    // own first day, so a 90-day FULL_BACKFILL of a 3-day-old account reads 3
+    // days. With the default (true) the engine recorded coverage of
+    // 2026-09-10..2026-12-10 - asserting we hold data for 89 days on which the
+    // account did not exist. Coverage now widens only over dates actually
+    // observed in the data.
+    coversRequestedWindow: false,
     historyLimitReason:
       "How far back summaries can be read is a property of the WakaTime plan " +
       "and is MEASURED on each backfill rather than assumed: the walk stops " +
@@ -395,11 +438,42 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
       }
 
       const accountEarliest = (await options.readAccountEarliest?.()) ?? null;
-      // Never ask for days before the account existed; that is not a gap.
+
+      // ---------------------------------------------------------------------
+      // THE FLOOR IS THE ACCOUNT'S OWN FIRST DAY, AND IT IS LOAD-BEARING.
+      //
+      // Measured live (F35): WakaTime answers HTTP 200 with a ZERO-FILLED day
+      // for ANY date requested - including dates years before the account
+      // existed. Asking for 2026-01-01 on an account created 2026-12-08
+      // returned seven days of `total_seconds: 0`, not a 402 and not an empty
+      // array.
+      //
+      // Those zeros are not measurements. Storing them would assert "the owner
+      // did no coding on 2026-01-01" when the truth is "no measurement could
+      // possibly exist for that date" - exactly the zero-versus-unknown
+      // conflation requirement 4 forbids. So the walk is clamped to the first
+      // day the account itself has, and days before it are never requested and
+      // never stored.
+      // ---------------------------------------------------------------------
       const floor =
         accountEarliest !== null && diffLocalDays(accountEarliest, windowStart) < 0
           ? accountEarliest
           : windowStart;
+
+      if (accountEarliest === null) {
+        // Without a first-data date there is nothing to clamp against, and the
+        // zero-fill behaviour means the provider will cheerfully answer for
+        // every date asked. Say so rather than storing the zeros silently.
+        await limit("daily_summaries", {
+          code: "PROVIDER_ZERO_FILLS_HISTORY",
+          detail:
+            `WakaTime did not report a first-data date for this account, so the ` +
+            `backfill could not be clamped to the account's own lifetime. Because ` +
+            `the API answers HTTP 200 with zero-filled days for any date ` +
+            `requested, zero-second days at the older end of this range may mean ` +
+            `"no data exists" rather than "no coding happened".`,
+        });
+      }
 
       let chunkEnd = today;
       // Collected rather than min-tracked in place: TypeScript's narrowing of a
@@ -437,9 +511,11 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
 
         const days = parsed.data;
         if (days.length === 0) {
-          // Nothing served for a chunk inside the account's own lifetime. On a
-          // free plan that is the retention wall showing up as emptiness
-          // rather than as a 402.
+          // Kept as a defensive path for plans and accounts that behave this
+          // way, but measured against this account it never fires: WakaTime
+          // zero-fills instead of returning nothing (F35). Which is precisely
+          // why the floor above, not this branch, is what keeps unmeasurable
+          // dates out of the database.
           if (servedDates.length > 0) {
             planWallHit = true;
             ctx.logger.warn("daily_summaries", "provider served an empty chunk; treating as the wall", {
@@ -455,6 +531,11 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
             items: [parsed],
             pageCursor: chunkStart,
             fetchedAt: new Date(),
+            // Carried to normalize() so a zero day is only stored when it can
+            // be attributed to a date the account could have data for. Without
+            // the floor, a zero might mean "no account yet" rather than "no
+            // coding", and storing it would fabricate a measurement (F35).
+            meta: { trustZeroDays: accountEarliest !== null },
             ...(parsed.is_truncated === true
               ? { degraded: { reason: "provider flagged this range truncated" } }
               : {}),
@@ -468,6 +549,30 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
       const earliestServed = servedDates.sort()[0] as LocalDate | undefined;
       if (earliestServed !== undefined) {
         const measuredWindowDays = diffLocalDays(earliestServed, today) + 1;
+
+        // Recorded on EVERY sync, not only when a wall is hit, because it is
+        // the measurement that stops a reader over-trusting this provider:
+        // WakaTime never refuses an old range, so "no 402 and no gaps" is NOT
+        // evidence of complete history. The window below is bounded by what we
+        // asked for and by the account's own first day - not by proof that
+        // nothing older exists.
+        await limit("daily_summaries", {
+          code: "PROVIDER_ZERO_FILLS_HISTORY",
+          detail:
+            `WakaTime answers HTTP 200 with zero-filled days for any date range ` +
+            `requested, including dates before this account existed (measured ` +
+            `live: a request for 2026-01-01..2026-01-07 returned 7 zero days ` +
+            `rather than a 402 or an empty array). Consequently the absence of a ` +
+            `plan refusal and the absence of recorded coverage gaps prove NOTHING ` +
+            `about historical completeness for this provider. This sync read ` +
+            `${earliestServed}..${today} (${measuredWindowDays} day(s)), bounded ` +
+            (accountEarliest === null
+              ? `by the requested window only.`
+              : `by the account's own first data date of ${accountEarliest}.`) +
+            ` Zero-second days inside that range are genuine measurements; days ` +
+            `outside it are not requested and not stored.`,
+        });
+
         if (planWallHit) {
           await limit("daily_summaries", {
             code: "PLAN_RESTRICTED",
@@ -490,12 +595,16 @@ export function createWakaTimeProvider(options: WakaTimeProviderOptions): DataPr
           latest: today,
           measuredWindowDays,
           planWallHit,
+          clampedToAccountStart: accountEarliest,
         });
       }
     },
 
     normalize(batch) {
-      return normalizeSummariesBatch(WakaSummariesSchema.parse(batch.items[0]));
+      const trustZeroDays = batch.meta?.["trustZeroDays"];
+      return normalizeSummariesBatch(WakaSummariesSchema.parse(batch.items[0]), {
+        trustZeroDays: trustZeroDays === undefined ? true : trustZeroDays === true,
+      });
     },
 
     async persist(batch, tx) {

@@ -390,7 +390,7 @@ exact versions; keep them that way.
 | 1 | Architecture, schema, metric definitions | done |
 | 2 | App skeleton, DB, auth, health, docs | **done** |
 | 3 | GitHub integration + sync engine | **done** |
-| 4 | Codeforces, LeetCode, WakaTime adapters | **done** (WakaTime awaiting an OAuth token) |
+| 4 | Codeforces, LeetCode, WakaTime adapters + scheduler | **done** |
 | 5 | Unified activity projections + analytics | |
 | 6 | Docker image, CI, security review, deployment docs | |
 
@@ -408,3 +408,37 @@ feed losing history between syncs).
 2026-11-01 WakaTime restricts API keys to editor plugins and refuses every REST
 read endpoint. Create a token at <https://wakatime.com/oauth> and set
 `WAKATIME_OAUTH_TOKEN`; see `docs/ARCHITECTURE.md` F30/F31.
+
+### Scheduling
+
+The scheduler is a `setInterval` in the API process - no queue, no worker. It
+is off by default; set `SYNC_SCHEDULER_ENABLED=true` to turn it on. Each
+provider has its own interval, set independently in `.env` and written to the
+database by `bun run db:seed`:
+
+| Provider | Default | Reason |
+|---|---|---|
+| GitHub | 60 min | ~60-80 requests against a 5000/hour budget |
+| Codeforces | 120 min | 1 request / 2s documented; problemset cached 7 days |
+| LeetCode | **30 min** | a data-loss boundary, not a preference: only the 20 most recent accepted submissions are ever visible |
+| WakaTime | 60 min | ~3-5 requests per sync; the overlap re-read absorbs a miss |
+
+`bun run integration:disable -- --provider <name>` records a deliberate
+shut-off that no re-seed or scheduler tick will undo.
+
+### Backups
+
+`bun run db:backup` / `bun run db:restore` wrap `pg_dump` and `pg_restore`.
+LeetCode observed submissions and WakaTime daily summaries **cannot be
+re-synced** once they age out of what the providers serve, so this database is
+the only copy. See **[docs/BACKUP.md](docs/BACKUP.md)** - including why a dump
+is as sensitive as `.env`, and why the restore script refuses to touch your
+development database.
+
+### What "no coverage gaps" does not mean
+
+Every `/integrations` entry carries `gapsProveCompleteness: false`. A gap is
+only recorded where something was *detected* as missing, and detection depends
+on the provider admitting it - WakaTime answers with zero-filled days for dates
+before your account existed, LeetCode simply never serves older submissions.
+Read `freshness.coverage.limitations` to learn what is actually held.

@@ -173,5 +173,21 @@ export const IntegrationSchema = z
         detail: z.string().nullable(),
       }),
     ),
+    /**
+     * Reported next to the gaps because the two are read together and the
+     * wrong inference is the obvious one.
+     */
+    gapsProveCompleteness: z.literal(false).openapi({
+      description:
+        "ALWAYS false. An empty `coverageGaps` array does NOT mean the " +
+        "history is complete. A gap is only recorded where something was " +
+        "detected as missing, and detection depends on the provider " +
+        "admitting it: WakaTime answers HTTP 200 with zero-filled days for " +
+        "dates before the account existed, LeetCode simply never serves more " +
+        "than its 20 most recent accepted submissions, and GitHub aggregates " +
+        "private activity without itemising it. Read " +
+        "`freshness.coverage.earliestSyncedDate`, `backfillCompleted` and " +
+        "`freshness.coverage.limitations` to know what is actually held.",
+    }),
   })
   .openapi("Integration");
