@@ -37,6 +37,36 @@ services:
       retries: 10
       start_period: 10s
 
+  api:
+    image: meapi:0.2.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meapi-api
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: ${DOCKER_DATABASE_URL:?Set DOCKER_DATABASE_URL in .env}
+      SYNC_SCHEDULER_ENABLED: "true"
+
+    ports:
+      - "127.0.0.1:3000:3000"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  
 volumes:
   meapi-pgdata:
     name: meapi-pgdata
