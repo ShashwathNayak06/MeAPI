@@ -7,7 +7,7 @@
 # container on 5432 and a local PostgreSQL 18 service on 5434 - so a hardcoded
 # 5432 fails with "port is already allocated". Override POSTGRES_HOST_PORT if
 # 5433 is taken too, and keep DATABASE_URL in step with it.
-
+name: meapi-migrated
 services:
   postgres:
     # Pinned to an exact patch version, not `18-alpine`, so a rebuild months
@@ -25,9 +25,9 @@ services:
       TZ: UTC
       PGTZ: UTC
     ports:
-      - "${POSTGRES_HOST_PORT:-5433}:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
-      - meapi-pgdata:/var/lib/postgresql/data
+      - meapi-pgdata:/var/lib/postgresql
     healthcheck:
       # Named user/db explicitly: bare pg_isready can report ready before the
       # init scripts have created the application database.
@@ -40,3 +40,4 @@ services:
 volumes:
   meapi-pgdata:
     name: meapi-pgdata
+    external: true
