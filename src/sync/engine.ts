@@ -640,7 +640,24 @@ export class SyncEngine {
             ...(request.mode === "FULL_BACKFILL" ? { backfillCompleted: true } : {}),
           });
         }
-        if (state.earliestSyncedDate !== null && state.latestSyncedDate !== null) {
+        if (
+          provider === "CODEFORCES" &&
+          capability === "submissions"
+        ) {
+          if (reportedSwept.length > 0 && failedRows === 0) {
+            await resolveGapsWithin(
+              prisma,
+              provider,
+              capability,
+              sweptFrom,
+              sweptTo,
+              "SYNC_FAILED",
+            );
+          }
+        } else if (
+          state.earliestSyncedDate !== null &&
+          state.latestSyncedDate !== null
+        ) {
           await resolveGapsWithin(
             prisma,
             provider,

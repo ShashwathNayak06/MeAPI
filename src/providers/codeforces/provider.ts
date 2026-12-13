@@ -306,11 +306,29 @@ export function createCodeforcesProvider(
           };
         }
 
-        if (submissions.length < pageSize) break;
+        if (submissions.length < pageSize) {
+          // The available submission history has been exhausted.
+          // Report the verified window only after all batches were processed.
+          yield {
+            capability: "submissions",
+            items: [],
+            pageCursor: String(from),
+            fetchedAt: new Date(),
+            sweptRange: {
+              from: toLocalDate(ctx.window.start, ctx.timeZone),
+              to: toLocalDate(ctx.window.end, ctx.timeZone),
+            },
+          };
+          break;
+        }
+
+        if (page >= 200) {
+          throw new Error(
+            "Codeforces submission pagination limit reached before history was exhausted",
+          );
+        }
+
         from += pageSize;
-        // 200 pages * 1,000 = 200k submissions; far beyond any real account,
-        // and a hard stop against a pagination contract change.
-        if (page > 200) break;
       }
     },
 

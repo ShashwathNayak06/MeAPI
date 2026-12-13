@@ -428,6 +428,7 @@ export async function resolveGapsWithin(
   capability: string,
   from: LocalDate,
   to: LocalDate,
+  reason?: CoverageGapReason,
 ): Promise<number> {
   const result = await prisma.coverageGap.updateMany({
     where: {
@@ -436,8 +437,10 @@ export async function resolveGapsWithin(
       resolvedAt: null,
       startDate: { gte: localDateToDbDate(from) },
       endDate: { lte: localDateToDbDate(to) },
+      ...(reason !== undefined ? { reason } : {}),
     },
     data: { resolvedAt: new Date() },
   });
+
   return result.count;
 }
