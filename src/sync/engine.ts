@@ -557,6 +557,10 @@ export class SyncEngine {
                 : {}),
             });
             return persisted;
+          }, {
+            maxWait: 10_000,
+            timeout: provider === "CODEFORCES" &&
+              capability === "submissions" ? 60_000 : 5_000,
           });
 
           created += stats.created;

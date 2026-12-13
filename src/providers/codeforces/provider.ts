@@ -295,12 +295,16 @@ export function createCodeforcesProvider(
         );
         const submissions = CfSubmissionListSchema.parse(raw);
 
-        yield {
-          capability: "submissions",
-          items: submissions,
-          pageCursor: String(from),
-          fetchedAt: new Date(),
-        };
+        const batchSize = 20;
+
+        for (let i = 0; i < submissions.length; i += batchSize) {
+          yield {
+            capability: "submissions",
+            items: submissions.slice(i, i + batchSize),
+            pageCursor: String(from),
+            fetchedAt: new Date(),
+          };
+        }
 
         if (submissions.length < pageSize) break;
         from += pageSize;
